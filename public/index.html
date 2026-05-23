@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NextDrop — Secure LAN File Transfer</title>
+  <meta name="description" content="Transfer files securely across your local network with zero storage.">
+
+  <!-- Google Fonts: Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+
+  <!-- Stylesheet -->
+  <link rel="stylesheet" href="css/style.css">
+
+  <!-- Socket.IO Client (global, not ES module) -->
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+</head>
+<body>
+
+  <!-- ============================================= -->
+  <!-- Animated Background Orbs                      -->
+  <!-- ============================================= -->
+  <div id="bg-animation">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <!-- ============================================= -->
+  <!-- Toast / Notification Container                -->
+  <!-- ============================================= -->
+  <div id="notification-container"></div>
+
+  <!-- ============================================= -->
+  <!-- AUTH VIEW                                     -->
+  <!-- ============================================= -->
+  <div id="auth-view" class="view active">
+    <div class="auth-container">
+
+      <!-- Logo & Branding -->
+      <div class="logo">
+        <div class="logo-icon" id="logo-icon">⬡</div>
+        <h1>Next<span class="gradient-text">Drop</span></h1>
+        <p class="tagline">Secure LAN File Transfer</p>
+      </div>
+
+      <!-- Auth Card -->
+      <div class="auth-card glass-card">
+
+        <!-- Tabs -->
+        <div class="auth-tabs">
+          <button id="login-tab" class="auth-tab active">Sign In</button>
+          <button id="register-tab" class="auth-tab">Create Account</button>
+        </div>
+
+        <!-- Login Form -->
+        <form id="login-form" class="auth-form active">
+          <div class="input-group">
+            <input type="text" id="login-username" placeholder="Username" autocomplete="username" required>
+            <span class="input-icon">👤</span>
+          </div>
+          <div class="input-group">
+            <input type="password" id="login-password" placeholder="Password" autocomplete="current-password" required>
+            <span class="input-icon">🔒</span>
+          </div>
+          <button type="submit" id="login-btn" class="btn btn-primary btn-full">Sign In</button>
+        </form>
+
+        <!-- Register Form -->
+        <form id="register-form" class="auth-form">
+          <div class="input-group">
+            <input type="text" id="register-username" placeholder="Choose a username" autocomplete="username" required>
+            <span class="input-icon">👤</span>
+          </div>
+          <div class="input-group">
+            <input type="password" id="register-password" placeholder="Choose a password" autocomplete="new-password" required>
+            <span class="input-icon">🔒</span>
+          </div>
+          <div class="input-group">
+            <input type="password" id="register-confirm" placeholder="Confirm password" autocomplete="new-password" required>
+            <span class="input-icon">🔒</span>
+          </div>
+          <button type="submit" id="register-btn" class="btn btn-primary btn-full">Create Account</button>
+        </form>
+
+        <!-- Error display -->
+        <div id="auth-error" class="error-message"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============================================= -->
+  <!-- DASHBOARD VIEW                                -->
+  <!-- ============================================= -->
+  <div id="dashboard-view" class="view">
+
+    <!-- Top Navigation Bar -->
+    <nav id="top-bar" class="top-bar glass-card">
+      <div class="nav-brand">
+        <span class="logo-icon-sm">⬡</span>
+        <span class="brand-text">Next<span class="gradient-text">Drop</span></span>
+      </div>
+      <div class="nav-info">
+        <span id="connection-status" class="status-indicator">
+          <span class="status-dot online" id="status-dot"></span>
+          <span id="connection-label">Connected</span>
+        </span>
+        <span id="current-user" class="user-badge"></span>
+        <button id="logout-btn" class="btn btn-ghost" title="Logout">⏻</button>
+      </div>
+    </nav>
+
+    <!-- Mobile chat toggle (visible on small screens) -->
+    <button id="mobile-chat-toggle" class="btn btn-ghost mobile-chat-toggle" title="Toggle Chat">💬</button>
+
+    <!-- Main Content Grid -->
+    <div class="dashboard-grid">
+
+      <!-- LEFT: Online Users Panel -->
+      <aside class="panel users-panel glass-card">
+        <div class="panel-header">
+          <h2>🟢 Online</h2>
+          <span id="online-count" class="badge">0</span>
+        </div>
+        <div id="users-list" class="users-list">
+          <!-- Populated dynamically -->
+        </div>
+      </aside>
+
+      <!-- CENTER: Main Area -->
+      <main class="panel main-panel">
+
+        <!-- Stats Bar -->
+        <div class="stats-bar glass-card">
+          <div class="stat-item">
+            <span class="stat-value" id="stat-transfers">0</span>
+            <span class="stat-label">Transfers</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-value" id="stat-data">0 B</span>
+            <span class="stat-label">Data Moved</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-value" id="stat-online">0</span>
+            <span class="stat-label">Devices</span>
+          </div>
+        </div>
+
+        <!-- Drop Zone -->
+        <div id="drop-zone" class="drop-zone glass-card">
+          <div class="drop-zone-content" id="drop-zone-content">
+            <div class="drop-icon">📁</div>
+            <h3>Drop files here to send</h3>
+            <p>or click to browse • Select a user first</p>
+            <input type="file" id="file-input" multiple hidden>
+          </div>
+          <div class="drop-zone-active" id="drop-zone-active">
+            <div class="drop-icon-active">⬇️</div>
+            <h3>Release to upload</h3>
+          </div>
+        </div>
+
+        <!-- Active Transfers -->
+        <div class="transfers-section">
+          <h3 class="section-title">Active Transfers</h3>
+          <div id="transfers-list" class="transfers-list">
+            <div class="empty-state" id="transfers-empty">
+              <span>No active transfers</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Recent Activity -->
+        <div class="history-section">
+          <h3 class="section-title">Recent Activity</h3>
+          <div id="activity-feed" class="activity-feed">
+            <div class="empty-state" id="activity-empty">
+              <span>No recent activity</span>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- RIGHT: Chat Panel -->
+      <aside id="chat-panel" class="panel chat-panel glass-card">
+        <div class="panel-header">
+          <h2>💬 Chat</h2>
+          <span id="chat-target" class="badge">Select a user</span>
+        </div>
+        <div id="chat-messages" class="chat-messages">
+          <div class="empty-state" id="chat-empty">
+            <span>Click a user to start chatting</span>
+          </div>
+        </div>
+        <div class="chat-input-area">
+          <div id="typing-indicator" class="typing-indicator hidden"></div>
+          <form id="chat-form" class="chat-form">
+            <input type="text" id="chat-input" placeholder="Type a message..." maxlength="2000" disabled>
+            <button type="submit" id="chat-send-btn" class="btn btn-primary" disabled>➤</button>
+          </form>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- ============================================= -->
+  <!-- INCOMING TRANSFER MODAL                       -->
+  <!-- ============================================= -->
+  <div id="transfer-modal" class="modal hidden">
+    <div class="modal-overlay" id="transfer-modal-overlay"></div>
+    <div class="modal-content glass-card">
+      <div class="modal-icon">📨</div>
+      <h3>Incoming File</h3>
+      <p id="transfer-modal-info"></p>
+      <div class="modal-details">
+        <span id="transfer-modal-filename"></span>
+        <span id="transfer-modal-size"></span>
+      </div>
+      <div class="modal-actions">
+        <button id="transfer-accept-btn" class="btn btn-primary">Accept</button>
+        <button id="transfer-reject-btn" class="btn btn-danger">Decline</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============================================= -->
+  <!-- FILE PREVIEW MODAL                            -->
+  <!-- ============================================= -->
+  <div id="preview-modal" class="modal hidden">
+    <div class="modal-overlay" id="preview-modal-overlay"></div>
+    <div class="modal-content glass-card preview-content">
+      <div class="modal-header">
+        <h3 id="preview-title">File Preview</h3>
+        <button id="preview-close-btn" class="btn btn-ghost">✕</button>
+      </div>
+      <div id="preview-body" class="preview-body"></div>
+      <div class="modal-actions">
+        <button id="preview-download-btn" class="btn btn-primary">Download</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- App entry point (ES module) -->
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
