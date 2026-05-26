@@ -5,43 +5,38 @@
    dashboard, file-transfer, and chat modules.
    ============================================= */
 
-import { initAuth, logout, getToken, getUsername } from './auth.js';
+import { initAuth, getToken, getUsername } from './auth.js';
 import { initFileTransfer } from './fileTransfer.js';
-import { initChat } from './chat.js';
+import { initChat, getActiveChatTarget } from './chat.js';
 import { initDashboard } from './dashboard.js';
 
 // ── State ──────────────────────────────────────
 let socket = null;
-let currentView = 'auth';
+
+// ── Constants ──────────────────────────────────
+const NOTIFICATION_DEFAULT_MS = 4000;
 
 // ── View Management ────────────────────────────
 
 /**
  * Switch between 'auth' and 'dashboard' views.
- * Hides all .view elements and activates the target.
- * @param {'auth'|'dashboard'} viewName
  */
 export function showView(viewName) {
-  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
   const target = document.getElementById(`${viewName}-view`);
-  if (target) {
-    target.classList.add('active');
-    currentView = viewName;
-  }
+  if (target) target.classList.add('active');
 }
 
 // ── Socket.IO Management ───────────────────────
 
 /**
  * Create and configure the Socket.IO connection.
- * The JWT is sent in the auth handshake so the
- * server can identify the user on every reconnect.
+ * The JWT travels in the auth handshake.
  */
 function connectSocket() {
   const token = getToken();
   if (!token) return null;
 
-  // Connect with auth token
   socket = io({
     auth: { token },
     reconnectionAttempts: 10,
@@ -49,14 +44,16 @@ function connectSocket() {
   });
 
   socket.on('connect', () => {
-    showNotification('Connected to NextDrop', 'success');
     updateConnectionStatus(true);
   });
 
   socket.on('connect_error', (err) => {
     console.error('[Socket] connect_error:', err.message);
-    // If the server rejects our token, log out
-    if (err.message === 'Authentication error' || err.message === 'jwt expired') {
+    if (
+      err.message === 'Authentication required' ||
+      err.message === 'Authentication error' ||
+      err.message === 'jwt expired'
+    ) {
       showNotification('Session expired — please sign in again', 'error');
       handleLogout();
     }
@@ -64,8 +61,11 @@ function connectSocket() {
 
   socket.on('disconnect', (reason) => {
     console.warn('[Socket] disconnected:', reason);
-    showNotification('Disconnected from server', 'error');
     updateConnectionStatus(false);
+    // Only show toast for unexpected disconnects, not graceful logout
+    if (reason !== 'io client disconnect') {
+      showNotification('Connection lost — reconnecting…', 'error');
+    }
   });
 
   socket.on('reconnect', () => {
@@ -73,12 +73,15 @@ function connectSocket() {
     updateConnectionStatus(true);
   });
 
+  // Server is shutting down — let the user know
+  socket.on('server:shutdown', () => {
+    showNotification('Server is shutting down', 'error', 8000);
+    updateConnectionStatus(false);
+  });
+
   return socket;
 }
 
-/**
- * Tear down the socket connection cleanly.
- */
 function disconnectSocket() {
   if (socket) {
     socket.disconnect();
@@ -86,18 +89,12 @@ function disconnectSocket() {
   }
 }
 
-/**
- * Getter so other modules can access the live socket.
- */
 export function getSocket() {
   return socket;
 }
 
 // ── Connection Status ──────────────────────────
 
-/**
- * Toggle the green/red dot + label in the top bar.
- */
 function updateConnectionStatus(online) {
   const dot = document.getElementById('status-dot');
   const label = document.getElementById('connection-label');
@@ -113,53 +110,65 @@ function updateConnectionStatus(online) {
 // ── Notifications ──────────────────────────────
 
 /**
- * Show a toast notification in the top-right corner.
- * Also fires a browser Notification if permitted.
+ * Show a toast in the top-right corner.
  *
- * @param {string}  message   Text to display
- * @param {'info'|'success'|'error'} type  Visual style
- * @param {number}  duration  ms before auto-dismiss (0 = sticky)
+ * @param {string} message
+ * @param {'info'|'success'|'error'} type
+ * @param {number} duration  ms; 0 = sticky
+ * @param {{ desktop?: boolean }} [opts]  desktop = also fire OS notification
  */
-export function showNotification(message, type = 'info', duration = 4000) {
+export function showNotification(message, type = 'info', duration = NOTIFICATION_DEFAULT_MS, opts = {}) {
   const container = document.getElementById('notification-container');
   if (!container) return;
 
-  // Choose icon per type
-  const icons = { success: '✓', error: '✕', info: 'ℹ' };
+  const icons = { success: '✓', error: '✕', info: 'i' };
   const icon = icons[type] || icons.info;
 
-  // Build element
   const el = document.createElement('div');
   el.className = `notification ${type}`;
   el.innerHTML = `
     <span class="notification-icon">${icon}</span>
-    <span class="notification-text">${escapeHtml(message)}</span>
+    <span class="notification-text"></span>
   `;
+  // textContent assignment is XSS-safe and faster than the old DOM-escape trick
+  el.querySelector('.notification-text').textContent = message;
 
   container.appendChild(el);
 
-  // Auto-dismiss
   if (duration > 0) {
     setTimeout(() => {
       el.classList.add('dismissing');
-      el.addEventListener('animationend', () => el.remove());
+      el.addEventListener('animationend', () => el.remove(), { once: true });
     }, duration);
   }
 
-  // Browser notification (non-blocking)
-  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+  // Browser notification — only when the document is hidden AND the caller
+  // explicitly opted in. (Previously fired for every toast → spammy.)
+  if (
+    opts.desktop &&
+    document.visibilityState === 'hidden' &&
+    typeof Notification !== 'undefined' &&
+    Notification.permission === 'granted'
+  ) {
     try {
       new Notification('NextDrop', { body: message, silent: true });
-    } catch (_) { /* ignore */ }
+    } catch (_) {
+      /* ignore */
+    }
   }
 }
 
 /**
- * Ask the browser for notification permission.
+ * Helper for chat-toast routing: only show chat-related toast when the
+ * sender is NOT the currently-open chat target.
  */
+export function shouldNotifyForChat(fromUsername) {
+  return getActiveChatTarget() !== fromUsername;
+}
+
 function requestNotificationPermission() {
   if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-    Notification.requestPermission();
+    Notification.requestPermission().catch(() => {});
   }
 }
 
@@ -167,21 +176,41 @@ function requestNotificationPermission() {
 
 /**
  * Convert byte count to human-readable string.
- * @param {number} bytes
- * @returns {string}
  */
 export function formatFileSize(bytes) {
-  if (bytes === 0) return '0 B';
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const value = bytes / Math.pow(1024, i);
   return `${value.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
 /**
+ * Format a transfer rate (bytes per second).
+ */
+export function formatRate(bytesPerSecond) {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return '—';
+  return `${formatFileSize(bytesPerSecond)}/s`;
+}
+
+/**
+ * Format an ETA in seconds as a short string.
+ */
+export function formatEta(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '—';
+  if (seconds < 60) return `${Math.ceil(seconds)}s`;
+  if (seconds < 3600) {
+    const m = Math.floor(seconds / 60);
+    const s = Math.round(seconds % 60);
+    return `${m}m ${s}s`;
+  }
+  const h = Math.floor(seconds / 3600);
+  const m = Math.round((seconds % 3600) / 60);
+  return `${h}h ${m}m`;
+}
+
+/**
  * Format an ISO timestamp into a short local time string.
- * @param {string|number} timestamp
- * @returns {string}
  */
 export function formatTime(timestamp) {
   const date = new Date(timestamp);
@@ -190,7 +219,6 @@ export function formatTime(timestamp) {
   const mins = date.getMinutes().toString().padStart(2, '0');
   const time = `${hours}:${mins}`;
 
-  // Same day → just time; otherwise include date
   if (
     date.getDate() === now.getDate() &&
     date.getMonth() === now.getMonth() &&
@@ -202,34 +230,38 @@ export function formatTime(timestamp) {
 }
 
 /**
- * Basic HTML entity escape to prevent XSS in dynamic strings.
+ * Fast HTML entity escape using a small lookup table (no DOM allocation).
  */
+const HTML_ESCAPE_MAP = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+const HTML_ESCAPE_RE = /[&<>"']/g;
 export function escapeHtml(str) {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
+  return String(str).replace(HTML_ESCAPE_RE, (ch) => HTML_ESCAPE_MAP[ch]);
 }
 
 // ── Auth Callbacks ─────────────────────────────
 
-/**
- * Called by auth module after a successful login.
- */
-function onLoginSuccess(token, username) {
-  localStorage.setItem('token', token);
-  localStorage.setItem('username', username);
-  connectSocket();
+function bootDashboard(username) {
   showView('dashboard');
   const userBadge = document.getElementById('current-user');
-  if (userBadge) userBadge.textContent = `👤 ${username}`;
+  if (userBadge) userBadge.textContent = username;
   initDashboard(socket);
   initFileTransfer(socket);
   initChat(socket);
 }
 
-/**
- * Called by auth module (or connect_error) to log out.
- */
+function onLoginSuccess(token, username) {
+  localStorage.setItem('token', token);
+  localStorage.setItem('username', username);
+  connectSocket();
+  bootDashboard(username);
+}
+
 function handleLogout() {
   disconnectSocket();
   localStorage.removeItem('token');
@@ -239,43 +271,29 @@ function handleLogout() {
 
 // ── Initialisation ─────────────────────────────
 
-/**
- * Boot the application on DOMContentLoaded.
- * Checks for an existing token, validates it,
- * and resumes the session or shows the login screen.
- */
 async function init() {
   requestNotificationPermission();
 
-  // Wire up auth UI (tabs, forms, logout button)
-  initAuth(onLoginSuccess, handleLogout);
+  // Wire up auth UI; pass showNotification so auth.js doesn't need a
+  // dynamic import workaround for a circular dependency.
+  initAuth({ onLogin: onLoginSuccess, onLogout: handleLogout, showNotification });
 
   const token = getToken();
   const username = getUsername();
 
   if (token && username) {
-    // Try to validate the existing session
     try {
       const res = await fetch('/api/auth/me', {
         headers: { Authorization: `Bearer ${token}` },
       });
-
       if (res.ok) {
-        // Session is still valid — resume
         connectSocket();
-        showView('dashboard');
-        const userBadge = document.getElementById('current-user');
-        if (userBadge) userBadge.textContent = `👤 ${username}`;
-        initDashboard(socket);
-        initFileTransfer(socket);
-        initChat(socket);
+        bootDashboard(username);
         return;
       }
     } catch (_) {
       /* network error — fall through to auth */
     }
-
-    // Token invalid — clean up
     localStorage.removeItem('token');
     localStorage.removeItem('username');
   }
@@ -297,9 +315,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const toggleBtn = document.getElementById('mobile-chat-toggle');
   const chatPanel = document.getElementById('chat-panel');
   if (toggleBtn && chatPanel) {
-    toggleBtn.addEventListener('click', () => {
-      chatPanel.classList.toggle('visible');
-    });
+    toggleBtn.addEventListener('click', () => chatPanel.classList.toggle('visible'));
   }
 });
 

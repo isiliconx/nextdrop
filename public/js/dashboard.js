@@ -1,8 +1,8 @@
 /* =============================================
    NextDrop — Dashboard & Online Users (dashboard.js)
    =============================================
-   Manages the users list, stats display,
-   activity feed, and user selection.
+   Online-users sidebar, stats, activity feed,
+   user selection.
    ============================================= */
 
 import { formatFileSize, formatTime, escapeHtml } from './app.js';
@@ -12,105 +12,103 @@ import { setChatTarget } from './chat.js';
 
 // ── State ──────────────────────────────────────
 let socket = null;
-
-/** @type {Array<{username: string}>} */
 let onlineUsers = [];
-
-/** Currently highlighted user */
 let selectedUser = null;
 
-// ── Colour Palette for Avatars ─────────────────
+// ── Refined avatar palette — restrained, cohesive with the new theme ───────
 const AVATAR_GRADIENTS = [
-  'linear-gradient(135deg, #667eea, #764ba2)',
-  'linear-gradient(135deg, #f093fb, #f5576c)',
-  'linear-gradient(135deg, #4facfe, #00f2fe)',
-  'linear-gradient(135deg, #43e97b, #38f9d7)',
-  'linear-gradient(135deg, #fa709a, #fee140)',
-  'linear-gradient(135deg, #a18cd1, #fbc2eb)',
-  'linear-gradient(135deg, #fccb90, #d57eeb)',
-  'linear-gradient(135deg, #e0c3fc, #8ec5fc)',
-  'linear-gradient(135deg, #f5576c, #ff6f91)',
-  'linear-gradient(135deg, #00d4ff, #7c3aed)',
+  'linear-gradient(135deg, #8b7355, #d4af7f)', // bronze → champagne
+  'linear-gradient(135deg, #1e3a5f, #4a6fa5)', // navy → steel
+  'linear-gradient(135deg, #4a3f5f, #8e7cc3)', // plum → lavender
+  'linear-gradient(135deg, #2d5f5d, #6dab9a)', // teal → sage
+  'linear-gradient(135deg, #6b4226, #c69963)', // walnut → caramel
+  'linear-gradient(135deg, #3a3a4e, #7d7e96)', // graphite → silver
+  'linear-gradient(135deg, #5a3a52, #b07a9e)', // mauve → rose
+  'linear-gradient(135deg, #2c3e50, #95a5b8)', // midnight → mist
+  'linear-gradient(135deg, #4f4536, #b8a274)', // bronze → gold
+  'linear-gradient(135deg, #1a3a4f, #5d8aa8)', // ocean → ice
 ];
 
 // ── Public API ─────────────────────────────────
 
-/**
- * Initialise socket listeners and request initial data.
- */
 export function initDashboard(sock) {
   socket = sock;
-
   socket.on('users:update', updateUsersList);
   socket.on('stats:update', updateStats);
-
-  // Request initial stats
   socket.emit('stats:request');
 }
 
 /**
- * Add a line to the activity feed (capped at 50).
+ * Add an item to the activity feed.
  *
- * @param {string} icon   Emoji icon
- * @param {string} text   Description text
- * @param {number|string} timestamp
+ * Two call shapes are supported (back-compat with older callers):
+ *   addActivityItem(kind, primaryText, secondaryText, timestamp)
+ *   addActivityItem(legacyIcon, text, timestamp)
  */
-export function addActivityItem(icon, text, timestamp) {
+export function addActivityItem(...args) {
+  let kind = 'event';
+  let primary = '';
+  let secondary = '';
+  let timestamp = Date.now();
+
+  if (args.length >= 4) {
+    [kind, primary, secondary, timestamp] = args;
+  } else if (args.length === 3) {
+    // legacy: (icon, text, timestamp)
+    [, primary, timestamp] = args;
+    kind = 'event';
+  } else {
+    primary = args[0] || '';
+  }
+
   const feed = document.getElementById('activity-feed');
   if (!feed) return;
 
-  // Remove empty state
   const empty = document.getElementById('activity-empty');
   if (empty) empty.remove();
 
+  const glyph = kind === 'sent' ? '↑' : kind === 'received' ? '↓' : '·';
   const el = document.createElement('div');
-  el.className = 'activity-item';
+  el.className = `activity-item activity-${kind}`;
   el.innerHTML = `
-    <span class="activity-icon">${icon}</span>
+    <span class="activity-glyph" aria-hidden="true">${glyph}</span>
     <div class="activity-text">
-      <span>${escapeHtml(text)}</span>
-      <span class="activity-time">${formatTime(timestamp)}</span>
+      <span class="activity-primary"></span>
+      <span class="activity-meta">
+        <span class="activity-secondary"></span>
+        <span class="activity-time"></span>
+      </span>
     </div>
   `;
+  el.querySelector('.activity-primary').textContent = primary;
+  el.querySelector('.activity-secondary').textContent = secondary;
+  el.querySelector('.activity-time').textContent = formatTime(timestamp);
 
-  // Newest first
   feed.prepend(el);
 
-  // Cap at 50 items
-  while (feed.children.length > 50) {
-    feed.removeChild(feed.lastChild);
-  }
+  while (feed.children.length > 50) feed.removeChild(feed.lastChild);
 }
 
-/**
- * Programmatic user selection (e.g. from outside).
- */
 export function selectUser(username) {
   handleSelectUser(username);
 }
 
 // ── Internal Handlers ──────────────────────────
 
-/**
- * Receive the updated users list from the server
- * and re-render the sidebar.
- */
 function updateUsersList(users) {
   const me = getUsername();
-  onlineUsers = (users || []).filter(u => {
+  onlineUsers = (users || []).filter((u) => {
     const name = typeof u === 'string' ? u : u.username;
     return name !== me;
   });
 
-  // Update counters
   const countBadge = document.getElementById('online-count');
   const statOnline = document.getElementById('stat-online');
-  if (countBadge) countBadge.textContent = onlineUsers.length;
-  if (statOnline) statOnline.textContent = onlineUsers.length;
+  if (countBadge) countBadge.textContent = String(onlineUsers.length);
+  if (statOnline) statOnline.textContent = String(onlineUsers.length);
 
-  // If the selected user went offline, deselect
   if (selectedUser) {
-    const stillOnline = onlineUsers.some(u => {
+    const stillOnline = onlineUsers.some((u) => {
       const name = typeof u === 'string' ? u : u.username;
       return name === selectedUser;
     });
@@ -124,9 +122,6 @@ function updateUsersList(users) {
   renderUsers();
 }
 
-/**
- * Render the online-users sidebar list.
- */
 function renderUsers() {
   const list = document.getElementById('users-list');
   if (!list) return;
@@ -147,42 +142,34 @@ function renderUsers() {
     el.className = `user-item${isSelected ? ' selected' : ''}`;
     el.dataset.username = username;
     el.innerHTML = `
-      <div class="user-avatar" style="background: ${gradient}">${initial}</div>
+      <div class="user-avatar" style="background: ${gradient}"></div>
       <div class="user-info">
-        <span class="user-name">${escapeHtml(username)}</span>
-        <span class="user-status"><span class="user-status-dot"></span> Online</span>
+        <span class="user-name"></span>
+        <span class="user-status"><span class="user-status-dot"></span>Online</span>
       </div>
     `;
+    el.querySelector('.user-avatar').textContent = initial;
+    el.querySelector('.user-name').textContent = username;
 
     el.addEventListener('click', () => handleSelectUser(username));
     list.appendChild(el);
   }
 }
 
-/**
- * Select a user for file transfer + chat.
- */
 function handleSelectUser(username) {
   selectedUser = username;
-
-  // Update UI highlights
-  document.querySelectorAll('.user-item').forEach(el => {
+  document.querySelectorAll('.user-item').forEach((el) => {
     el.classList.toggle('selected', el.dataset.username === username);
   });
-
-  // Propagate to other modules
   setSelectedUser(username);
   setChatTarget(username);
 }
 
-/**
- * Update the stats bar with server-provided data.
- */
 function updateStats({ totalTransfers, totalBytes } = {}) {
   const transfers = document.getElementById('stat-transfers');
   const data = document.getElementById('stat-data');
   if (transfers && totalTransfers !== undefined) {
-    transfers.textContent = totalTransfers;
+    transfers.textContent = String(totalTransfers);
   }
   if (data && totalBytes !== undefined) {
     data.textContent = formatFileSize(totalBytes);
@@ -191,15 +178,11 @@ function updateStats({ totalTransfers, totalBytes } = {}) {
 
 // ── Helpers ────────────────────────────────────
 
-/**
- * Deterministic gradient from a username string.
- * Hashes the characters to pick from the palette.
- */
 function getUserGradient(username) {
   let hash = 0;
   for (let i = 0; i < username.length; i++) {
     hash = username.charCodeAt(i) + ((hash << 5) - hash);
-    hash = hash & hash; // Convert to 32-bit int
+    hash = hash & hash;
   }
   const index = Math.abs(hash) % AVATAR_GRADIENTS.length;
   return AVATAR_GRADIENTS[index];

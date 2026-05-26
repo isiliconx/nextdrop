@@ -1,8 +1,8 @@
 /* =============================================
    NextDrop — Real-time Chat Module (chat.js)
    =============================================
-   Peer-to-peer messaging via Socket.IO with
-   typing indicators and per-user history.
+   Per-user message history, typing indicators,
+   and routed delivery via Socket.IO.
    ============================================= */
 
 import { showNotification, formatTime, escapeHtml } from './app.js';
@@ -13,30 +13,22 @@ let socket = null;
 let chatTarget = null;
 
 /**
- * Per-user message history.
  * @type {Object<string, Array<{from: string, message: string, timestamp: number, isSent: boolean}>>}
  */
 const chatHistories = {};
 
-/** Debounce handle for typing emission */
 let typingEmitTimeout = null;
-
-/** Timer to hide the typing indicator */
 let typingDisplayTimeout = null;
 
 // ── Public API ─────────────────────────────────
 
-/**
- * Initialise socket listeners and form handlers.
- */
 export function initChat(sock) {
   socket = sock;
 
-  // ── Form submit ──
   const form = document.getElementById('chat-form');
   const input = document.getElementById('chat-input');
 
-  form.addEventListener('submit', (e) => {
+  form?.addEventListener('submit', (e) => {
     e.preventDefault();
     const text = input.value;
     if (text.trim()) {
@@ -45,11 +37,9 @@ export function initChat(sock) {
     }
   });
 
-  // ── Typing indicator (emit debounced) ──
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') return; // handled by submit
+  input?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') return;
     if (!chatTarget) return;
-
     if (!typingEmitTimeout) {
       socket.emit('chat:typing', { to: chatTarget });
     }
@@ -59,15 +49,14 @@ export function initChat(sock) {
     }, 1000);
   });
 
-  // ── Socket events ──
   socket.on('chat:message', handleIncomingMessage);
   socket.on('chat:message:sent', handleSentConfirmation);
   socket.on('chat:typing', handleTypingIndicator);
+  socket.on('chat:error', ({ message }) => showNotification(message || 'Chat error', 'error'));
 }
 
 /**
- * Switch the active chat peer. Called from
- * dashboard.js when a user is selected.
+ * Switch the active chat peer (called from dashboard.js).
  */
 export function setChatTarget(username) {
   chatTarget = username;
@@ -76,43 +65,39 @@ export function setChatTarget(username) {
   const input = document.getElementById('chat-input');
   const sendBtn = document.getElementById('chat-send-btn');
 
-  if (badge) badge.textContent = username || 'Select a user';
+  if (badge) badge.textContent = username || 'Select a recipient';
   if (input) input.disabled = !username;
   if (sendBtn) sendBtn.disabled = !username;
 
-  if (username) {
-    renderChatHistory(username);
-  }
+  if (username) renderChatHistory(username);
+}
+
+/**
+ * Used by app.js to decide whether an inbound chat should pop a toast.
+ */
+export function getActiveChatTarget() {
+  return chatTarget;
 }
 
 // ── Message Handling ───────────────────────────
 
-/**
- * Process an incoming message from another user.
- */
 function handleIncomingMessage({ from, message, timestamp }) {
   const ts = timestamp || Date.now();
 
-  // Ensure history array exists
   if (!chatHistories[from]) chatHistories[from] = [];
   chatHistories[from].push({ from, message, timestamp: ts, isSent: false });
 
-  // If this chat is currently open, render the bubble
   if (from === chatTarget) {
     appendBubble(message, false, ts);
     scrollChatToBottom();
   } else {
-    // Notify about message from another user
-    showNotification(`💬 ${from}: ${message.slice(0, 80)}`, 'info');
+    const preview = message.length > 80 ? message.slice(0, 80) + '…' : message;
+    showNotification(`${from}: ${preview}`, 'info', 4000, { desktop: true });
   }
 }
 
-/**
- * Server confirms our message was delivered.
- */
 function handleSentConfirmation({ to, message, timestamp }) {
   const ts = timestamp || Date.now();
-
   if (!chatHistories[to]) chatHistories[to] = [];
   chatHistories[to].push({ from: getUsername(), message, timestamp: ts, isSent: true });
 
@@ -122,9 +107,6 @@ function handleSentConfirmation({ to, message, timestamp }) {
   }
 }
 
-/**
- * Emit a chat message to the server.
- */
 function sendMessage(message) {
   if (!chatTarget || !message.trim()) return;
   socket.emit('chat:message', { to: chatTarget, message: message.trim() });
@@ -132,19 +114,18 @@ function sendMessage(message) {
 
 // ── Typing Indicator ───────────────────────────
 
-/**
- * Show "user is typing…" when the peer is typing.
- */
 function handleTypingIndicator({ from }) {
   if (from !== chatTarget) return;
-
   const indicator = document.getElementById('typing-indicator');
   if (!indicator) return;
 
   indicator.classList.remove('hidden');
   indicator.innerHTML = `
-    ${escapeHtml(from)} is typing<span class="typing-dots"><span></span><span></span><span></span></span>
+    <span class="typing-name"></span>
+    <span class="typing-suffix"> is typing</span>
+    <span class="typing-dots"><span></span><span></span><span></span></span>
   `;
+  indicator.querySelector('.typing-name').textContent = from;
 
   clearTimeout(typingDisplayTimeout);
   typingDisplayTimeout = setTimeout(() => {
@@ -155,9 +136,6 @@ function handleTypingIndicator({ from }) {
 
 // ── Rendering ──────────────────────────────────
 
-/**
- * Re-render the entire chat history for a user.
- */
 function renderChatHistory(username) {
   const container = document.getElementById('chat-messages');
   if (!container) return;
@@ -165,53 +143,39 @@ function renderChatHistory(username) {
 
   const history = chatHistories[username];
   if (!history || history.length === 0) {
-    container.innerHTML = `
-      <div class="empty-state" id="chat-empty">
-        <span>Start a conversation with ${escapeHtml(username)}</span>
-      </div>
-    `;
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.id = 'chat-empty';
+    empty.innerHTML = `<span>Start a conversation with </span><strong></strong>`;
+    empty.querySelector('strong').textContent = username;
+    container.appendChild(empty);
     return;
   }
 
   for (const msg of history) {
-    const bubble = createChatBubble(msg.message, msg.isSent, msg.timestamp);
-    container.appendChild(bubble);
+    container.appendChild(createChatBubble(msg.message, msg.isSent, msg.timestamp));
   }
-
   scrollChatToBottom();
 }
 
-/**
- * Create a single chat bubble DOM element.
- */
 function createChatBubble(message, isSent, timestamp) {
   const el = document.createElement('div');
   el.className = `chat-bubble ${isSent ? 'sent' : 'received'}`;
-  el.innerHTML = `
-    <p>${escapeHtml(message)}</p>
-    <span class="chat-time">${formatTime(timestamp)}</span>
-  `;
+  // Build with safe text insertion
+  el.innerHTML = `<p></p><span class="chat-time"></span>`;
+  el.querySelector('p').textContent = message;
+  el.querySelector('.chat-time').textContent = formatTime(timestamp);
   return el;
 }
 
-/**
- * Append a single bubble to the open chat.
- */
 function appendBubble(message, isSent, timestamp) {
   const container = document.getElementById('chat-messages');
   if (!container) return;
-
-  // Remove the empty state if present
   const empty = document.getElementById('chat-empty');
   if (empty) empty.remove();
-
-  const bubble = createChatBubble(message, isSent, timestamp);
-  container.appendChild(bubble);
+  container.appendChild(createChatBubble(message, isSent, timestamp));
 }
 
-/**
- * Scroll the chat container to the bottom.
- */
 function scrollChatToBottom() {
   const container = document.getElementById('chat-messages');
   if (container) {

@@ -3,104 +3,177 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>NextDrop — Secure LAN File Transfer</title>
-  <meta name="description" content="Transfer files securely across your local network with zero storage.">
+  <meta name="theme-color" content="#07070a">
+  <meta name="color-scheme" content="dark">
+  <title>NextDrop — Private LAN File Transfer</title>
+  <meta name="description" content="An elegant, zero-storage portal for sending files across your local network.">
 
-  <!-- Google Fonts: Inter -->
+  <!-- Fonts: Cormorant Garamond for the editorial serif, Inter for body -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
 
   <!-- Stylesheet -->
   <link rel="stylesheet" href="css/style.css">
 
-  <!-- Socket.IO Client (global, not ES module) -->
-  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <!-- Inline SVG sprite — referenced via <use href="#icon-name"> -->
+  <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+    <defs>
+      <!-- Hexagon mark — the wordmark logo -->
+      <symbol id="icon-hex" viewBox="0 0 24 24">
+        <path d="M12 2 21 7v10l-9 5-9-5V7l9-5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+        <path d="M12 7 16.5 9.5v5L12 17l-4.5-2.5v-5L12 7z" fill="currentColor" opacity="0.18"/>
+      </symbol>
+
+      <!-- User -->
+      <symbol id="icon-user" viewBox="0 0 24 24">
+        <circle cx="12" cy="8" r="3.6" fill="none" stroke="currentColor" stroke-width="1.4"/>
+        <path d="M4.5 19c1.6-3.2 4.4-4.8 7.5-4.8s5.9 1.6 7.5 4.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+      </symbol>
+
+      <!-- Lock -->
+      <symbol id="icon-lock" viewBox="0 0 24 24">
+        <rect x="5" y="10.5" width="14" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/>
+        <path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+        <circle cx="12" cy="14.5" r="1" fill="currentColor"/>
+      </symbol>
+
+      <!-- Power / logout -->
+      <symbol id="icon-power" viewBox="0 0 24 24">
+        <path d="M12 4v8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        <path d="M7.5 7.2a7 7 0 1 0 9 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+      </symbol>
+
+      <!-- Up arrow (in-circle) — for upload / drop hint -->
+      <symbol id="icon-upload" viewBox="0 0 24 24">
+        <path d="M12 17V6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        <path d="m7.5 10.5 4.5-4.5 4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M5 19h14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </symbol>
+
+      <!-- Down arrow — for incoming -->
+      <symbol id="icon-download" viewBox="0 0 24 24">
+        <path d="M12 5v12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        <path d="m7.5 12.5 4.5 4.5 4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+
+      <!-- Inbox / mail (incoming-file modal) -->
+      <symbol id="icon-inbox" viewBox="0 0 24 24">
+        <path d="M4 13h4l1.5 2.5h5L16 13h4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+        <path d="M5 13 7 6h10l2 7v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+      </symbol>
+
+      <!-- Chat bubble -->
+      <symbol id="icon-chat" viewBox="0 0 24 24">
+        <path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+      </symbol>
+
+      <!-- Send / paper plane -->
+      <symbol id="icon-send" viewBox="0 0 24 24">
+        <path d="M3 11.5 21 4l-7.5 17-2.2-7.3L3 11.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+        <path d="m11.3 13.7 9.7-9.7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+      </symbol>
+
+      <!-- Close (X) -->
+      <symbol id="icon-close" viewBox="0 0 24 24">
+        <path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </symbol>
+
+      <!-- Globe / online -->
+      <symbol id="icon-globe" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.4"/>
+        <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" fill="none" stroke="currentColor" stroke-width="1.4"/>
+      </symbol>
+
+      <!-- Sparkle / accent -->
+      <symbol id="icon-sparkle" viewBox="0 0 24 24">
+        <path d="M12 3v6m0 6v6M3 12h6m6 0h6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+      </symbol>
+    </defs>
+  </svg>
 </head>
 <body>
 
-  <!-- ============================================= -->
-  <!-- Animated Background Orbs                      -->
-  <!-- ============================================= -->
-  <div id="bg-animation">
+  <!-- Animated background -->
+  <div id="bg-animation" aria-hidden="true">
     <div class="orb orb-1"></div>
     <div class="orb orb-2"></div>
     <div class="orb orb-3"></div>
   </div>
 
-  <!-- ============================================= -->
-  <!-- Toast / Notification Container                -->
-  <!-- ============================================= -->
-  <div id="notification-container"></div>
+  <!-- Toasts -->
+  <div id="notification-container" aria-live="polite" aria-atomic="true"></div>
 
-  <!-- ============================================= -->
-  <!-- AUTH VIEW                                     -->
-  <!-- ============================================= -->
+  <!-- =================================================== -->
+  <!-- AUTH VIEW                                           -->
+  <!-- =================================================== -->
   <div id="auth-view" class="view active">
     <div class="auth-container">
 
-      <!-- Logo & Branding -->
+      <!-- Brand -->
       <div class="logo">
-        <div class="logo-icon" id="logo-icon">⬡</div>
-        <h1>Next<span class="gradient-text">Drop</span></h1>
-        <p class="tagline">Secure LAN File Transfer</p>
+        <span class="logo-mark" aria-hidden="true">
+          <svg><use href="#icon-hex"/></svg>
+        </span>
+        <h1>Next<em>Drop</em></h1>
+        <p class="tagline">Private · Local · Ephemeral</p>
       </div>
 
-      <!-- Auth Card -->
+      <!-- Auth card -->
       <div class="auth-card glass-card">
 
-        <!-- Tabs -->
-        <div class="auth-tabs">
-          <button id="login-tab" class="auth-tab active">Sign In</button>
-          <button id="register-tab" class="auth-tab">Create Account</button>
+        <div class="auth-tabs" role="tablist">
+          <button id="login-tab" class="auth-tab active" role="tab" aria-selected="true">Sign In</button>
+          <button id="register-tab" class="auth-tab" role="tab" aria-selected="false">Create Account</button>
         </div>
 
-        <!-- Login Form -->
-        <form id="login-form" class="auth-form active">
+        <!-- Sign in -->
+        <form id="login-form" class="auth-form active" autocomplete="on">
           <div class="input-group">
             <input type="text" id="login-username" placeholder="Username" autocomplete="username" required>
-            <span class="input-icon">👤</span>
+            <span class="input-icon" aria-hidden="true"><svg><use href="#icon-user"/></svg></span>
           </div>
           <div class="input-group">
             <input type="password" id="login-password" placeholder="Password" autocomplete="current-password" required>
-            <span class="input-icon">🔒</span>
+            <span class="input-icon" aria-hidden="true"><svg><use href="#icon-lock"/></svg></span>
           </div>
           <button type="submit" id="login-btn" class="btn btn-primary btn-full">Sign In</button>
         </form>
 
-        <!-- Register Form -->
-        <form id="register-form" class="auth-form">
+        <!-- Register -->
+        <form id="register-form" class="auth-form" autocomplete="on">
           <div class="input-group">
             <input type="text" id="register-username" placeholder="Choose a username" autocomplete="username" required>
-            <span class="input-icon">👤</span>
+            <span class="input-icon" aria-hidden="true"><svg><use href="#icon-user"/></svg></span>
           </div>
           <div class="input-group">
-            <input type="password" id="register-password" placeholder="Choose a password" autocomplete="new-password" required>
-            <span class="input-icon">🔒</span>
+            <input type="password" id="register-password" placeholder="Choose a password (min 8)" autocomplete="new-password" minlength="8" required>
+            <span class="input-icon" aria-hidden="true"><svg><use href="#icon-lock"/></svg></span>
           </div>
           <div class="input-group">
-            <input type="password" id="register-confirm" placeholder="Confirm password" autocomplete="new-password" required>
-            <span class="input-icon">🔒</span>
+            <input type="password" id="register-confirm" placeholder="Confirm password" autocomplete="new-password" minlength="8" required>
+            <span class="input-icon" aria-hidden="true"><svg><use href="#icon-lock"/></svg></span>
           </div>
           <button type="submit" id="register-btn" class="btn btn-primary btn-full">Create Account</button>
         </form>
 
-        <!-- Error display -->
-        <div id="auth-error" class="error-message"></div>
+        <div id="auth-error" class="error-message" role="alert"></div>
       </div>
     </div>
   </div>
 
-  <!-- ============================================= -->
-  <!-- DASHBOARD VIEW                                -->
-  <!-- ============================================= -->
+  <!-- =================================================== -->
+  <!-- DASHBOARD VIEW                                      -->
+  <!-- =================================================== -->
   <div id="dashboard-view" class="view">
 
-    <!-- Top Navigation Bar -->
-    <nav id="top-bar" class="top-bar glass-card">
+    <!-- Top bar -->
+    <nav id="top-bar" class="top-bar">
       <div class="nav-brand">
-        <span class="logo-icon-sm">⬡</span>
-        <span class="brand-text">Next<span class="gradient-text">Drop</span></span>
+        <span class="logo-mark-sm" aria-hidden="true">
+          <svg><use href="#icon-hex"/></svg>
+        </span>
+        <span class="brand-text">Next<em>Drop</em></span>
       </div>
       <div class="nav-info">
         <span id="connection-status" class="status-indicator">
@@ -108,20 +181,24 @@
           <span id="connection-label">Connected</span>
         </span>
         <span id="current-user" class="user-badge"></span>
-        <button id="logout-btn" class="btn btn-ghost" title="Logout">⏻</button>
+        <button id="logout-btn" class="btn btn-ghost btn-icon" title="Sign out" aria-label="Sign out">
+          <svg width="16" height="16" aria-hidden="true"><use href="#icon-power"/></svg>
+        </button>
       </div>
     </nav>
 
-    <!-- Mobile chat toggle (visible on small screens) -->
-    <button id="mobile-chat-toggle" class="btn btn-ghost mobile-chat-toggle" title="Toggle Chat">💬</button>
+    <!-- Mobile chat toggle -->
+    <button id="mobile-chat-toggle" class="btn mobile-chat-toggle" title="Toggle chat" aria-label="Toggle chat">
+      <svg width="22" height="22" aria-hidden="true"><use href="#icon-chat"/></svg>
+    </button>
 
-    <!-- Main Content Grid -->
+    <!-- Grid -->
     <div class="dashboard-grid">
 
-      <!-- LEFT: Online Users Panel -->
+      <!-- LEFT: Online users -->
       <aside class="panel users-panel glass-card">
         <div class="panel-header">
-          <h2>🟢 Online</h2>
+          <h2>Online</h2>
           <span id="online-count" class="badge">0</span>
         </div>
         <div id="users-list" class="users-list">
@@ -129,10 +206,10 @@
         </div>
       </aside>
 
-      <!-- CENTER: Main Area -->
+      <!-- CENTER: Main -->
       <main class="panel main-panel">
 
-        <!-- Stats Bar -->
+        <!-- Stats -->
         <div class="stats-bar glass-card">
           <div class="stat-item">
             <span class="stat-value" id="stat-transfers">0</span>
@@ -151,68 +228,75 @@
         <!-- Drop Zone -->
         <div id="drop-zone" class="drop-zone glass-card">
           <div class="drop-zone-content" id="drop-zone-content">
-            <div class="drop-icon">📁</div>
-            <h3>Drop files here to send</h3>
-            <p>or click to browse • Select a user first</p>
+            <span class="drop-icon" aria-hidden="true">
+              <svg><use href="#icon-upload"/></svg>
+            </span>
+            <h3>Drop files to send</h3>
+            <p>Or click to browse</p>
+            <span id="drop-zone-helper" class="drop-zone-helper">Select a recipient to begin</span>
             <input type="file" id="file-input" multiple hidden>
           </div>
           <div class="drop-zone-active" id="drop-zone-active">
-            <div class="drop-icon-active">⬇️</div>
+            <svg aria-hidden="true"><use href="#icon-download"/></svg>
             <h3>Release to upload</h3>
           </div>
         </div>
 
-        <!-- Active Transfers -->
-        <div class="transfers-section">
+        <!-- Active transfers -->
+        <section class="transfers-section">
           <h3 class="section-title">Active Transfers</h3>
           <div id="transfers-list" class="transfers-list">
             <div class="empty-state" id="transfers-empty">
               <span>No active transfers</span>
             </div>
           </div>
-        </div>
+        </section>
 
-        <!-- Recent Activity -->
-        <div class="history-section">
+        <!-- Recent activity -->
+        <section class="history-section">
           <h3 class="section-title">Recent Activity</h3>
           <div id="activity-feed" class="activity-feed">
             <div class="empty-state" id="activity-empty">
               <span>No recent activity</span>
             </div>
           </div>
-        </div>
+        </section>
       </main>
 
-      <!-- RIGHT: Chat Panel -->
+      <!-- RIGHT: Chat -->
       <aside id="chat-panel" class="panel chat-panel glass-card">
         <div class="panel-header">
-          <h2>💬 Chat</h2>
-          <span id="chat-target" class="badge">Select a user</span>
+          <h2>Conversation</h2>
+          <span id="chat-target" class="badge">Select a recipient</span>
         </div>
         <div id="chat-messages" class="chat-messages">
           <div class="empty-state" id="chat-empty">
-            <span>Click a user to start chatting</span>
+            <span>Select someone to start a conversation</span>
           </div>
         </div>
         <div class="chat-input-area">
           <div id="typing-indicator" class="typing-indicator hidden"></div>
-          <form id="chat-form" class="chat-form">
-            <input type="text" id="chat-input" placeholder="Type a message..." maxlength="2000" disabled>
-            <button type="submit" id="chat-send-btn" class="btn btn-primary" disabled>➤</button>
+          <form id="chat-form" class="chat-form" autocomplete="off">
+            <input type="text" id="chat-input" placeholder="Write a message…" maxlength="2000" disabled>
+            <button type="submit" id="chat-send-btn" class="btn btn-primary" disabled aria-label="Send message">
+              <svg aria-hidden="true"><use href="#icon-send"/></svg>
+            </button>
           </form>
         </div>
       </aside>
     </div>
   </div>
 
-  <!-- ============================================= -->
-  <!-- INCOMING TRANSFER MODAL                       -->
-  <!-- ============================================= -->
-  <div id="transfer-modal" class="modal hidden">
+  <!-- =================================================== -->
+  <!-- INCOMING TRANSFER MODAL                             -->
+  <!-- =================================================== -->
+  <div id="transfer-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="transfer-modal-title">
     <div class="modal-overlay" id="transfer-modal-overlay"></div>
-    <div class="modal-content glass-card">
-      <div class="modal-icon">📨</div>
-      <h3>Incoming File</h3>
+    <div class="modal-content">
+      <span class="modal-icon" aria-hidden="true">
+        <svg><use href="#icon-inbox"/></svg>
+      </span>
+      <h3 id="transfer-modal-title">Incoming File</h3>
       <p id="transfer-modal-info"></p>
       <div class="modal-details">
         <span id="transfer-modal-filename"></span>
@@ -225,15 +309,17 @@
     </div>
   </div>
 
-  <!-- ============================================= -->
-  <!-- FILE PREVIEW MODAL                            -->
-  <!-- ============================================= -->
-  <div id="preview-modal" class="modal hidden">
+  <!-- =================================================== -->
+  <!-- FILE PREVIEW MODAL                                  -->
+  <!-- =================================================== -->
+  <div id="preview-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="preview-title">
     <div class="modal-overlay" id="preview-modal-overlay"></div>
-    <div class="modal-content glass-card preview-content">
+    <div class="modal-content preview-content">
       <div class="modal-header">
-        <h3 id="preview-title">File Preview</h3>
-        <button id="preview-close-btn" class="btn btn-ghost">✕</button>
+        <h3 id="preview-title">Preview</h3>
+        <button id="preview-close-btn" class="btn btn-ghost btn-icon" aria-label="Close preview">
+          <svg width="16" height="16" aria-hidden="true"><use href="#icon-close"/></svg>
+        </button>
       </div>
       <div id="preview-body" class="preview-body"></div>
       <div class="modal-actions">
@@ -242,7 +328,10 @@
     </div>
   </div>
 
-  <!-- App entry point (ES module) -->
+  <!-- Socket.IO client -->
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+
+  <!-- App entry point -->
   <script type="module" src="js/app.js"></script>
 </body>
 </html>
