@@ -5,89 +5,86 @@
    and logout. Communicates with /api/auth/*.
    ============================================= */
 
-// ── State ──────────────────────────────────────
+// ── Constants ──────────────────────────────────
+const MIN_USERNAME_LENGTH = 3;
+const MAX_USERNAME_LENGTH = 20;
+const MIN_PASSWORD_LENGTH = 8;
+const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
+
+// ── Wired-in callbacks ─────────────────────────
 let onLoginCallback = null;
 let onLogoutCallback = null;
+let showNotification = (msg) => console.log('[notify]', msg);
 
 // ── Public API ─────────────────────────────────
 
 /**
- * Initialise the auth UI: tab switching, form
- * submissions, and logout button.
+ * Initialise the auth UI.
  *
- * @param {Function} onLogin  (token, username) => void
- * @param {Function} onLogout () => void
+ * @param {{
+ *   onLogin: (token: string, username: string) => void,
+ *   onLogout: () => void,
+ *   showNotification: (msg: string, type?: string) => void
+ * }} opts
  */
-export function initAuth(onLogin, onLogout) {
-  onLoginCallback = onLogin;
-  onLogoutCallback = onLogout;
+export function initAuth(opts = {}) {
+  onLoginCallback = opts.onLogin || null;
+  onLogoutCallback = opts.onLogout || null;
+  if (typeof opts.showNotification === 'function') {
+    showNotification = opts.showNotification;
+  }
 
-  // ── Tab switching ──
+  // ── Tabs ──
   const loginTab = document.getElementById('login-tab');
   const registerTab = document.getElementById('register-tab');
   const loginForm = document.getElementById('login-form');
   const registerForm = document.getElementById('register-form');
 
-  loginTab.addEventListener('click', () => {
+  loginTab?.addEventListener('click', () => {
     loginTab.classList.add('active');
-    registerTab.classList.remove('active');
-    loginForm.classList.add('active');
-    registerForm.classList.remove('active');
+    registerTab?.classList.remove('active');
+    loginForm?.classList.add('active');
+    registerForm?.classList.remove('active');
     clearAuthError();
   });
 
-  registerTab.addEventListener('click', () => {
+  registerTab?.addEventListener('click', () => {
     registerTab.classList.add('active');
-    loginTab.classList.remove('active');
-    registerForm.classList.add('active');
-    loginForm.classList.remove('active');
+    loginTab?.classList.remove('active');
+    registerForm?.classList.add('active');
+    loginForm?.classList.remove('active');
     clearAuthError();
   });
 
   // ── Form submissions ──
-  loginForm.addEventListener('submit', (e) => {
+  loginForm?.addEventListener('submit', (e) => {
     e.preventDefault();
     handleLogin();
   });
 
-  registerForm.addEventListener('submit', (e) => {
+  registerForm?.addEventListener('submit', (e) => {
     e.preventDefault();
     handleRegister();
   });
 
-  // ── Logout button ──
-  const logoutBtn = document.getElementById('logout-btn');
-  if (logoutBtn) {
-    logoutBtn.addEventListener('click', () => handleLogout());
-  }
+  // ── Logout ──
+  document.getElementById('logout-btn')?.addEventListener('click', () => handleLogout());
 }
 
-/**
- * Return the stored JWT (or null).
- */
 export function getToken() {
   return localStorage.getItem('token');
 }
 
-/**
- * Return the stored username (or null).
- */
 export function getUsername() {
   return localStorage.getItem('username');
 }
 
-/**
- * Programmatic logout.
- */
 export function logout() {
   handleLogout();
 }
 
 // ── Internal Handlers ──────────────────────────
 
-/**
- * Attempt login via POST /api/auth/login.
- */
 async function handleLogin() {
   const usernameInput = document.getElementById('login-username');
   const passwordInput = document.getElementById('login-password');
@@ -95,7 +92,6 @@ async function handleLogin() {
   const username = usernameInput.value.trim();
   const password = passwordInput.value;
 
-  // Basic validation
   if (!username || !password) {
     showAuthError('Please enter both username and password.');
     return;
@@ -110,18 +106,17 @@ async function handleLogin() {
       body: JSON.stringify({ username, password }),
     });
 
-    const data = await res.json();
+    let data = {};
+    try { data = await res.json(); } catch (_) { /* non-JSON */ }
 
     if (!res.ok) {
-      showAuthError(data.message || 'Login failed. Please try again.');
+      showAuthError(data.message || 'Sign-in failed. Please try again.');
       return;
     }
 
-    // Success — persist and notify app
     localStorage.setItem('username', username);
     if (onLoginCallback) onLoginCallback(data.token, username);
 
-    // Reset form
     usernameInput.value = '';
     passwordInput.value = '';
     clearAuthError();
@@ -133,9 +128,6 @@ async function handleLogin() {
   }
 }
 
-/**
- * Attempt registration via POST /api/auth/register.
- */
 async function handleRegister() {
   const usernameInput = document.getElementById('register-username');
   const passwordInput = document.getElementById('register-password');
@@ -146,17 +138,21 @@ async function handleRegister() {
   const password = passwordInput.value;
   const confirm = confirmInput.value;
 
-  // Validate
+  // ── Client-side validation ──
   if (!username || !password || !confirm) {
     showAuthError('All fields are required.');
     return;
   }
-  if (username.length < 3) {
-    showAuthError('Username must be at least 3 characters.');
+  if (username.length < MIN_USERNAME_LENGTH || username.length > MAX_USERNAME_LENGTH) {
+    showAuthError(`Username must be ${MIN_USERNAME_LENGTH}–${MAX_USERNAME_LENGTH} characters.`);
     return;
   }
-  if (password.length < 4) {
-    showAuthError('Password must be at least 4 characters.');
+  if (!USERNAME_RE.test(username)) {
+    showAuthError('Username may contain only letters, numbers, and underscores.');
+    return;
+  }
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    showAuthError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
     return;
   }
   if (password !== confirm) {
@@ -173,25 +169,28 @@ async function handleRegister() {
       body: JSON.stringify({ username, password }),
     });
 
-    const data = await res.json();
+    let data = {};
+    try { data = await res.json(); } catch (_) { /* non-JSON */ }
 
     if (!res.ok) {
-      showAuthError(data.message || 'Registration failed.');
+      // Surface server's retryAfter on rate-limit
+      if (res.status === 429 && data.retryAfter) {
+        showAuthError(`${data.message} (retry in ${data.retryAfter}s)`);
+      } else {
+        showAuthError(data.message || 'Registration failed.');
+      }
       return;
     }
 
-    // Success — switch to login tab
     clearAuthError();
     usernameInput.value = '';
     passwordInput.value = '';
     confirmInput.value = '';
 
-    // Auto-switch to Sign In tab
-    document.getElementById('login-tab').click();
+    // Switch to Sign In tab
+    document.getElementById('login-tab')?.click();
 
-    // Import showNotification dynamically to avoid circular deps
-    const { showNotification } = await import('./app.js');
-    showNotification('Account created! You can now sign in.', 'success');
+    showNotification('Account created — you can now sign in.', 'success');
   } catch (err) {
     console.error('[Auth] register error:', err);
     showAuthError('Network error. Is the server running?');
@@ -200,41 +199,28 @@ async function handleRegister() {
   }
 }
 
-/**
- * Handle logout action.
- */
 function handleLogout() {
   if (onLogoutCallback) onLogoutCallback();
 }
 
 // ── UI Helpers ─────────────────────────────────
 
-/**
- * Display an error inside the auth card.
- */
 function showAuthError(message) {
   const el = document.getElementById('auth-error');
-  if (el) {
-    el.textContent = message;
-    // Re-trigger fade animation
-    el.style.animation = 'none';
-    // eslint-disable-next-line no-unused-expressions
-    el.offsetHeight; // force reflow
-    el.style.animation = '';
-  }
+  if (!el) return;
+  el.textContent = message;
+  // Force re-trigger of the fade animation
+  el.style.animation = 'none';
+  // eslint-disable-next-line no-unused-expressions
+  el.offsetHeight;
+  el.style.animation = '';
 }
 
-/**
- * Clear the auth error display.
- */
 function clearAuthError() {
   const el = document.getElementById('auth-error');
   if (el) el.textContent = '';
 }
 
-/**
- * Toggle a button between normal and loading state.
- */
 function setButtonLoading(btn, loading, text) {
   if (!btn) return;
   btn.disabled = loading;

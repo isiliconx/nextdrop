@@ -1,43 +1,51 @@
 // ============================================================================
 // server/socketHandlers.js — NextDrop WebSocket Event Handlers
-// The heart of the application: zero-storage file relay, presence tracking,
-// real-time chat, and aggregate transfer statistics.
+// ----------------------------------------------------------------------------
+// Zero-storage file relay, presence tracking, real-time chat, and aggregate
+// transfer statistics.
 //
 // IMPORTANT: The server NEVER writes file data to disk. Binary chunks are
 // received from the sender and immediately forwarded to the recipient via
 // Socket.IO's native binary serialization.
+//
+// Security model:
+//   • Every transfer event verifies that the calling socket is an actual
+//     party to the transfer (sender for chunk/complete/cancel, recipient
+//     for accept/reject). UUID transferIds alone aren't sufficient.
+//   • Chunk payloads are size-bounded and shape-validated.
+//   • Stale transfers are auto-cancelled after an idle period.
+//   • Chat is rate-limited per-socket.
 // ============================================================================
 
 import { v4 as uuidv4 } from 'uuid';
+import { config } from './config.js';
 
 // ── Module-Level State ──────────────────────────────────────────────────────
 
 /** socketId → { username, socketId, joinedAt, deviceInfo } */
 const onlineUsers = new Map();
 
-/** transferId → { from, to, fileName, fileSize, fileType, startedAt, chunksReceived } */
+/**
+ * transferId → {
+ *   from, to, fileName, fileSize, fileType,
+ *   startedAt, lastActivityAt, chunksReceived, expectedChunks
+ * }
+ */
 const activeTransfers = new Map();
 
-/** Aggregate stats (survives individual transfer cleanup, resets on restart) */
+/** Aggregate stats (reset on restart) */
 const transferStats = { totalTransfers: 0, totalBytes: 0 };
 
-// ── Utilities ───────────────────────────────────────────────────────────────
-
-/**
- * Prefixed console logger with ISO timestamp for easy grepping.
- */
+// ── Logging ─────────────────────────────────────────────────────────────────
 function log(event, message) {
   console.log(`[${new Date().toISOString()}] [socket:${event}] ${message}`);
 }
 
-/**
- * Build a de-duplicated user list for broadcasting.
- * A single user may have multiple tabs (sockets); we collapse them into one
- * entry and expose the list of associated socket IDs internally.
- */
+// ── Presence helpers ────────────────────────────────────────────────────────
+
 function buildUserList() {
   const byUsername = new Map();
-  for (const [, info] of onlineUsers) {
+  for (const info of onlineUsers.values()) {
     if (!byUsername.has(info.username)) {
       byUsername.set(info.username, {
         username: info.username,
@@ -49,61 +57,115 @@ function buildUserList() {
   return Array.from(byUsername.values());
 }
 
-/**
- * Find ALL sockets belonging to a given username.
- * Returns an array of socket IDs (may be empty).
- */
 function findSocketsByUsername(username) {
-  const sockets = [];
-  for (const [socketId, info] of onlineUsers) {
-    if (info.username === username) {
-      sockets.push(socketId);
-    }
+  const ids = [];
+  for (const [sid, info] of onlineUsers) {
+    if (info.username === username) ids.push(sid);
   }
-  return sockets;
+  return ids;
 }
 
-/**
- * Emit an event to every socket owned by `username`.
- */
 function emitToUser(io, username, event, payload) {
-  const socketIds = findSocketsByUsername(username);
-  for (const sid of socketIds) {
+  for (const sid of findSocketsByUsername(username)) {
     io.to(sid).emit(event, payload);
   }
 }
 
-/**
- * Cancel every active transfer that involves the given username (as sender
- * or recipient) and notify the other party.
- */
+function isUserOnline(username) {
+  for (const info of onlineUsers.values()) {
+    if (info.username === username) return true;
+  }
+  return false;
+}
+
+// ── Transfer helpers ────────────────────────────────────────────────────────
+
+function cancelTransfer(io, transferId, reason) {
+  const tr = activeTransfers.get(transferId);
+  if (!tr) return;
+  emitToUser(io, tr.from, 'transfer:cancelled', { transferId, reason });
+  emitToUser(io, tr.to, 'transfer:cancelled', { transferId, reason });
+  activeTransfers.delete(transferId);
+  log('transfer:cancel', `${transferId} cancelled (${reason || 'no reason'})`);
+}
+
 function cancelTransfersForUser(io, username) {
-  for (const [transferId, transfer] of activeTransfers) {
-    if (transfer.from === username || transfer.to === username) {
-      const otherParty =
-        transfer.from === username ? transfer.to : transfer.from;
-      emitToUser(io, otherParty, 'transfer:cancelled', { transferId });
-      activeTransfers.delete(transferId);
-      log('transfer:cancel', `Auto-cancelled ${transferId} (user ${username} disconnected)`);
+  for (const [tid, tr] of activeTransfers) {
+    if (tr.from === username || tr.to === username) {
+      const otherParty = tr.from === username ? tr.to : tr.from;
+      emitToUser(io, otherParty, 'transfer:cancelled', {
+        transferId: tid,
+        reason: 'peer_disconnected',
+      });
+      activeTransfers.delete(tid);
+      log('transfer:cancel', `${tid} auto-cancelled (${username} disconnected)`);
     }
   }
 }
 
-// ── Main Setup ──────────────────────────────────────────────────────────────
-
 /**
- * Register all Socket.IO event handlers on the given `io` instance.
- * Called once during server bootstrap.
- *
- * @param {import('socket.io').Server} io
+ * Validate that an incoming binary chunk is well-formed and within size limit.
+ * Returns true on success, false if the socket should be rejected.
  */
+function isValidChunk(chunk) {
+  if (!chunk) return false;
+  // Socket.IO delivers binary as Buffer (Node) — accept Buffer/ArrayBuffer/TypedArray
+  let byteLength = 0;
+  if (Buffer.isBuffer(chunk)) byteLength = chunk.length;
+  else if (chunk instanceof ArrayBuffer) byteLength = chunk.byteLength;
+  else if (ArrayBuffer.isView(chunk)) byteLength = chunk.byteLength;
+  else return false;
+  return byteLength > 0 && byteLength <= config.transfer.maxChunkSize;
+}
+
+// ── Idle transfer sweep ─────────────────────────────────────────────────────
+// Periodically clean up transfers with no chunk activity for too long. This
+// prevents memory leaks if a sender abandons a transfer without disconnecting.
+function startIdleSweep(io) {
+  const interval = setInterval(() => {
+    const now = Date.now();
+    for (const [tid, tr] of activeTransfers) {
+      if (now - tr.lastActivityAt > config.transfer.idleTimeoutMs) {
+        cancelTransfer(io, tid, 'idle_timeout');
+      }
+    }
+  }, config.transfer.sweepIntervalMs);
+  // Don't keep the event loop alive just for this
+  interval.unref();
+  return interval;
+}
+
+// ── Chat rate limiting (per-socket) ─────────────────────────────────────────
+function makeChatRateLimiter() {
+  const buckets = new WeakMap(); // socket → number[]
+  return function isRateLimited(socket) {
+    const now = Date.now();
+    const cutoff = now - config.chat.rateWindowMs;
+    const recent = (buckets.get(socket) || []).filter((t) => t > cutoff);
+    if (recent.length >= config.chat.maxMessagesPerWindow) {
+      buckets.set(socket, recent);
+      return true;
+    }
+    recent.push(now);
+    buckets.set(socket, recent);
+    return false;
+  };
+}
+
+// ============================================================================
+//  Main setup
+// ============================================================================
+
 export default function setupSocketHandlers(io) {
+  startIdleSweep(io);
+  const isChatRateLimited = makeChatRateLimiter();
+
   io.on('connection', (socket) => {
     try {
       const { username } = socket.user;
       const deviceInfo = socket.handshake.auth.deviceInfo || null;
 
-      // ── Register user ───────────────────────────────────────────────
+      // ── Register user ──────────────────────────────────────────────
       onlineUsers.set(socket.id, {
         username,
         socketId: socket.id,
@@ -113,10 +175,7 @@ export default function setupSocketHandlers(io) {
 
       log('connection', `${username} connected (${socket.id})`);
 
-      // Broadcast updated presence to everyone
       io.emit('users:update', buildUserList());
-
-      // Send current stats to the newly connected client
       socket.emit('stats:update', { ...transferStats });
 
       // ================================================================
@@ -127,7 +186,10 @@ export default function setupSocketHandlers(io) {
         try {
           log('disconnect', `${username} disconnected (${socket.id})`);
           onlineUsers.delete(socket.id);
-          cancelTransfersForUser(io, username);
+          // Only cancel transfers if the user has NO remaining sockets
+          if (!isUserOnline(username)) {
+            cancelTransfersForUser(io, username);
+          }
           io.emit('users:update', buildUserList());
         } catch (err) {
           console.error('[socket:disconnect] Error:', err);
@@ -138,39 +200,59 @@ export default function setupSocketHandlers(io) {
       //  FILE TRANSFER — Zero-Storage Relay
       // ================================================================
 
-      // ── Request a transfer ──────────────────────────────────────────
+      // ── Request a transfer (sender) ────────────────────────────────
       socket.on('transfer:request', (data) => {
         try {
           const { to, fileName, fileSize, fileType } = data || {};
 
-          if (!to || !fileName || fileSize == null) {
+          if (
+            !to ||
+            typeof to !== 'string' ||
+            !fileName ||
+            typeof fileName !== 'string' ||
+            typeof fileSize !== 'number' ||
+            !Number.isFinite(fileSize) ||
+            fileSize < 0
+          ) {
             return socket.emit('transfer:error', {
-              message: 'Missing required fields: to, fileName, fileSize.',
+              message: 'Invalid transfer request.',
             });
           }
 
-          // Validate target is online
-          const targetSockets = findSocketsByUsername(to);
-          if (targetSockets.length === 0) {
+          // Refuse self-transfers
+          if (to === username) {
+            return socket.emit('transfer:error', {
+              message: 'You cannot send a file to yourself.',
+            });
+          }
+
+          if (!isUserOnline(to)) {
             return socket.emit('transfer:error', {
               message: `User "${to}" is not online.`,
             });
           }
 
           const transferId = uuidv4();
+          const expectedChunks = Math.max(
+            1,
+            Math.ceil(fileSize / config.transfer.chunkSize),
+          );
 
-          // Persist transfer metadata
           activeTransfers.set(transferId, {
             from: username,
             to,
-            fileName,
+            fileName: String(fileName).slice(0, 512),
             fileSize,
-            fileType: fileType || 'application/octet-stream',
+            fileType:
+              typeof fileType === 'string'
+                ? fileType.slice(0, 128)
+                : 'application/octet-stream',
             startedAt: Date.now(),
+            lastActivityAt: Date.now(),
             chunksReceived: 0,
+            expectedChunks,
           });
 
-          // Notify recipient(s)
           emitToUser(io, to, 'transfer:incoming', {
             transferId,
             from: username,
@@ -179,7 +261,6 @@ export default function setupSocketHandlers(io) {
             fileType,
           });
 
-          // Acknowledge to sender
           socket.emit('transfer:initiated', { transferId });
 
           log(
@@ -188,30 +269,31 @@ export default function setupSocketHandlers(io) {
           );
         } catch (err) {
           console.error('[socket:transfer:request] Error:', err);
-          socket.emit('transfer:error', { message: 'Failed to initiate transfer.' });
+          socket.emit('transfer:error', {
+            message: 'Failed to initiate transfer.',
+          });
         }
       });
 
-      // ── Accept an incoming transfer ────────────────────────────────
+      // ── Accept (recipient only) ────────────────────────────────────
       socket.on('transfer:accept', (data) => {
         try {
           const { transferId } = data || {};
-          const transfer = activeTransfers.get(transferId);
+          const tr = activeTransfers.get(transferId);
 
-          if (!transfer) {
+          if (!tr) {
             return socket.emit('transfer:error', {
               message: 'Transfer not found or already expired.',
             });
           }
-
-          // Only the intended recipient may accept
-          if (transfer.to !== username) {
+          if (tr.to !== username) {
             return socket.emit('transfer:error', {
               message: 'You are not the recipient of this transfer.',
             });
           }
 
-          emitToUser(io, transfer.from, 'transfer:accepted', { transferId });
+          tr.lastActivityAt = Date.now();
+          emitToUser(io, tr.from, 'transfer:accepted', { transferId });
           log('transfer:accept', `${username} accepted ${transferId}`);
         } catch (err) {
           console.error('[socket:transfer:accept] Error:', err);
@@ -219,23 +301,27 @@ export default function setupSocketHandlers(io) {
         }
       });
 
-      // ── Reject an incoming transfer ────────────────────────────────
+      // ── Reject (recipient only) ────────────────────────────────────
       socket.on('transfer:reject', (data) => {
         try {
           const { transferId } = data || {};
-          const transfer = activeTransfers.get(transferId);
+          const tr = activeTransfers.get(transferId);
 
-          if (!transfer) {
+          if (!tr) {
             return socket.emit('transfer:error', {
               message: 'Transfer not found or already expired.',
             });
           }
+          if (tr.to !== username) {
+            return socket.emit('transfer:error', {
+              message: 'You are not the recipient of this transfer.',
+            });
+          }
 
-          emitToUser(io, transfer.from, 'transfer:rejected', {
+          emitToUser(io, tr.from, 'transfer:rejected', {
             transferId,
             by: username,
           });
-
           activeTransfers.delete(transferId);
           log('transfer:reject', `${username} rejected ${transferId}`);
         } catch (err) {
@@ -244,104 +330,138 @@ export default function setupSocketHandlers(io) {
         }
       });
 
-      // ── Relay a binary chunk (THE CORE) ─────────────────────────────
-      // Chunks flow:  Sender  →  Server (no disk)  →  Recipient
-      // Socket.IO handles ArrayBuffer / Buffer serialization natively.
+      // ── Relay a binary chunk (sender only) ─────────────────────────
       socket.on('transfer:chunk', (data) => {
         try {
           const { transferId, chunkIndex, totalChunks, chunk } = data || {};
-          const transfer = activeTransfers.get(transferId);
+          const tr = activeTransfers.get(transferId);
 
-          if (!transfer) {
+          if (!tr) {
             return socket.emit('transfer:error', {
               message: 'Transfer not found. It may have been cancelled.',
             });
           }
 
-          // Increment chunk counter
-          transfer.chunksReceived += 1;
+          // AUTHORIZATION: only the original sender may push chunks
+          if (tr.from !== username) {
+            return socket.emit('transfer:error', {
+              message: 'Not authorized to send chunks for this transfer.',
+            });
+          }
 
-          // Forward the binary chunk to the recipient — zero copy intent
-          emitToUser(io, transfer.to, 'transfer:chunk', {
+          // Shape & size validation
+          if (
+            typeof chunkIndex !== 'number' ||
+            typeof totalChunks !== 'number' ||
+            chunkIndex < 0 ||
+            totalChunks <= 0 ||
+            chunkIndex >= totalChunks
+          ) {
+            return socket.emit('transfer:error', {
+              message: 'Invalid chunk metadata.',
+            });
+          }
+          if (!isValidChunk(chunk)) {
+            return socket.emit('transfer:error', {
+              message: `Chunk too large or malformed (max ${config.transfer.maxChunkSize} bytes).`,
+            });
+          }
+
+          tr.chunksReceived += 1;
+          tr.lastActivityAt = Date.now();
+
+          // Forward to recipient
+          emitToUser(io, tr.to, 'transfer:chunk', {
             transferId,
             chunkIndex,
             totalChunks,
-            chunk, // ArrayBuffer/Buffer — passed through as-is
+            chunk,
           });
 
-          // Calculate and broadcast progress to both parties
+          // Progress to both sides
           const progress = Math.round(((chunkIndex + 1) / totalChunks) * 100);
-          const progressPayload = { transferId, progress, chunkIndex, totalChunks };
-
-          socket.emit('transfer:progress', progressPayload);
-          emitToUser(io, transfer.to, 'transfer:progress', progressPayload);
+          const payload = { transferId, progress, chunkIndex, totalChunks };
+          socket.emit('transfer:progress', payload);
+          emitToUser(io, tr.to, 'transfer:progress', payload);
         } catch (err) {
           console.error('[socket:transfer:chunk] Error:', err);
           socket.emit('transfer:error', { message: 'Chunk relay failed.' });
         }
       });
 
-      // ── Transfer complete ──────────────────────────────────────────
+      // ── Mark complete (sender only) ────────────────────────────────
       socket.on('transfer:complete', (data) => {
         try {
           const { transferId } = data || {};
-          const transfer = activeTransfers.get(transferId);
+          const tr = activeTransfers.get(transferId);
 
-          if (!transfer) {
+          if (!tr) {
             return socket.emit('transfer:error', {
               message: 'Transfer not found.',
             });
           }
+          if (tr.from !== username) {
+            return socket.emit('transfer:error', {
+              message: 'Not authorized to complete this transfer.',
+            });
+          }
 
-          // Update aggregate stats
           transferStats.totalTransfers += 1;
-          transferStats.totalBytes += transfer.fileSize;
+          transferStats.totalBytes += tr.fileSize;
 
-          // Notify both parties
-          emitToUser(io, transfer.to, 'transfer:complete', {
+          emitToUser(io, tr.to, 'transfer:complete', {
             transferId,
-            fileName: transfer.fileName,
-            fileSize: transfer.fileSize,
+            fileName: tr.fileName,
+            fileSize: tr.fileSize,
           });
           socket.emit('transfer:complete', { transferId });
 
-          // Broadcast updated stats to all connected clients
           io.emit('stats:update', { ...transferStats });
 
           log(
             'transfer:complete',
-            `${transfer.from} → ${transfer.to} | ${transfer.fileName} (${transfer.fileSize} bytes) completed`,
+            `${tr.from} → ${tr.to} | ${tr.fileName} (${tr.fileSize} bytes)`,
           );
 
           activeTransfers.delete(transferId);
         } catch (err) {
           console.error('[socket:transfer:complete] Error:', err);
-          socket.emit('transfer:error', { message: 'Failed to finalize transfer.' });
+          socket.emit('transfer:error', {
+            message: 'Failed to finalize transfer.',
+          });
         }
       });
 
-      // ── Cancel an in-progress transfer ─────────────────────────────
+      // ── Cancel (either party) ──────────────────────────────────────
       socket.on('transfer:cancel', (data) => {
         try {
           const { transferId } = data || {};
-          const transfer = activeTransfers.get(transferId);
+          const tr = activeTransfers.get(transferId);
 
-          if (!transfer) {
+          if (!tr) {
             return socket.emit('transfer:error', {
               message: 'Transfer not found.',
             });
           }
+          // AUTHORIZATION: must be a party to the transfer
+          if (tr.from !== username && tr.to !== username) {
+            return socket.emit('transfer:error', {
+              message: 'Not authorized to cancel this transfer.',
+            });
+          }
 
-          // Figure out who the "other party" is and notify them
-          const otherParty =
-            transfer.from === username ? transfer.to : transfer.from;
-          emitToUser(io, otherParty, 'transfer:cancelled', { transferId });
-
+          const otherParty = tr.from === username ? tr.to : tr.from;
+          emitToUser(io, otherParty, 'transfer:cancelled', {
+            transferId,
+            reason: 'cancelled_by_peer',
+          });
           activeTransfers.delete(transferId);
           log('transfer:cancel', `${username} cancelled ${transferId}`);
         } catch (err) {
           console.error('[socket:transfer:cancel] Error:', err);
-          socket.emit('transfer:error', { message: 'Failed to cancel transfer.' });
+          socket.emit('transfer:error', {
+            message: 'Failed to cancel transfer.',
+          });
         }
       });
 
@@ -353,24 +473,40 @@ export default function setupSocketHandlers(io) {
         try {
           const { to, message } = data || {};
 
-          if (!to || typeof message !== 'string' || message.trim().length === 0) {
+          if (
+            !to ||
+            typeof to !== 'string' ||
+            typeof message !== 'string' ||
+            message.trim().length === 0
+          ) {
             return socket.emit('chat:error', {
-              message: 'Invalid chat message. "to" and "message" are required.',
+              message: '"to" and a non-empty "message" are required.',
+            });
+          }
+          if (to === username) {
+            return socket.emit('chat:error', {
+              message: 'You cannot send messages to yourself.',
             });
           }
 
-          // Enforce a sensible max length to prevent abuse
-          const sanitized = message.slice(0, 2000);
+          if (isChatRateLimited(socket)) {
+            return socket.emit('chat:error', {
+              message: 'You are sending messages too quickly. Slow down.',
+            });
+          }
+
+          const sanitized = message.slice(0, config.chat.maxMessageLength);
           const timestamp = new Date().toISOString();
 
-          // Deliver to recipient
-          emitToUser(io, to, 'chat:message', {
-            from: username,
-            message: sanitized,
-            timestamp,
-          });
+          if (isUserOnline(to)) {
+            emitToUser(io, to, 'chat:message', {
+              from: username,
+              message: sanitized,
+              timestamp,
+            });
+          }
 
-          // Confirm delivery back to sender
+          // Always confirm to the sender so their UI can render the bubble
           socket.emit('chat:message:sent', {
             to,
             message: sanitized,
@@ -385,7 +521,8 @@ export default function setupSocketHandlers(io) {
       socket.on('chat:typing', (data) => {
         try {
           const { to } = data || {};
-          if (!to) return;
+          if (!to || typeof to !== 'string') return;
+          if (to === username) return;
           emitToUser(io, to, 'chat:typing', { from: username });
         } catch (err) {
           console.error('[socket:chat:typing] Error:', err);
@@ -404,7 +541,6 @@ export default function setupSocketHandlers(io) {
         }
       });
     } catch (err) {
-      // Catch-all for the connection handler itself
       console.error('[socket:connection] Critical error during setup:', err);
     }
   });

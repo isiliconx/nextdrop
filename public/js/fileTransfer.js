@@ -1,71 +1,74 @@
 /* =============================================
    NextDrop — File Transfer Engine (fileTransfer.js)
    =============================================
-   Handles drag-drop, chunked upload/download via
-   Socket.IO binary events, progress tracking,
-   transfer queue, and file preview.
+   Drag-drop, chunked upload/download via Socket.IO
+   binary events, progress tracking with speed+ETA,
+   transfer queue, cancel support, and file preview.
    ============================================= */
 
-import { showNotification, formatFileSize, formatTime, escapeHtml } from './app.js';
+import {
+  showNotification,
+  formatFileSize,
+  formatRate,
+  formatEta,
+  escapeHtml,
+} from './app.js';
 import { addActivityItem } from './dashboard.js';
 
 // ── Constants ──────────────────────────────────
-const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB per chunk
+const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MiB per chunk — must match server config
+const PROGRESS_UI_THROTTLE_MS = 80;
 
 // ── State ──────────────────────────────────────
 let socket = null;
 let selectedUser = null;
 
-/** @type {Map<string, {file: File, totalChunks: number, sent: number}>} */
+/** transferId → { file, totalChunks, sentChunks, startedAt, lastTickAt, lastTickBytes } */
 const outgoingTransfers = new Map();
 
-/** @type {Map<string, {fileName:string, fileSize:number, fileType:string, chunks:ArrayBuffer[], totalChunks:number, received:number}>} */
+/** transferId → { fileName, fileSize, fileType, chunks, totalChunks, received, startedAt, lastTickAt, lastTickBytes } */
 const incomingTransfers = new Map();
 
-/** @type {{file: File, targetUser: string}[]} */
+/** Outbound queue: items pending socket initiation */
 const transferQueue = [];
 
-/** Pending transfer request waiting for the server to assign an id */
-let pendingFile = null;
+/** correlationId → file (so we don't lose context if multiple requests go out) */
+const pendingByCorrelation = new Map();
+let nextCorrelation = 1;
 
-/** The transfer id shown in the incoming modal right now */
-let pendingIncomingTransferId = null;
-let pendingIncomingMeta = null;
+/** Ack waiting from server for our most recent request */
+let waitingInitiatedFor = null;
 
-// Track whether we are currently sending
 let isSending = false;
 
-// Preview blob reference (for download button)
+// Preview blob references
 let previewBlob = null;
 let previewFileName = null;
 
+// Throttle UI updates
+const lastUiUpdateAt = new Map();
+
 // ── Initialisation ─────────────────────────────
 
-/**
- * Wire up drop-zone, file-input, modal buttons,
- * and all socket listeners related to transfers.
- */
 export function initFileTransfer(sock) {
   socket = sock;
-
   setupDropZone();
+  setupGlobalDragOverlay();
   setupSocketListeners();
   setupModalButtons();
   setupPreviewModal();
 }
 
 /**
- * Called from the dashboard when a user is selected.
+ * Called from dashboard when a user is selected.
  */
 export function setSelectedUser(username) {
   selectedUser = username;
-
-  // Update drop zone helper text
-  const p = document.querySelector('#drop-zone-content p');
-  if (p) {
-    p.textContent = username
-      ? `or click to browse • Sending to ${username}`
-      : 'or click to browse • Select a user first';
+  const helper = document.getElementById('drop-zone-helper');
+  if (helper) {
+    helper.textContent = username
+      ? `Sending to ${username}`
+      : 'Select a recipient to begin';
   }
 }
 
@@ -76,9 +79,7 @@ function setupDropZone() {
   const fileInput = document.getElementById('file-input');
   if (!zone || !fileInput) return;
 
-  // Click to browse
   zone.addEventListener('click', (e) => {
-    // Don't trigger if clicking the active overlay (shouldn't happen, but safe)
     if (e.target.closest('.drop-zone-active')) return;
     fileInput.click();
   });
@@ -86,64 +87,77 @@ function setupDropZone() {
   fileInput.addEventListener('change', () => {
     if (fileInput.files.length) {
       handleFiles(fileInput.files);
-      fileInput.value = ''; // reset so same file can be re-selected
+      fileInput.value = '';
     }
   });
 
-  // Drag-and-drop events
-  zone.addEventListener('dragenter', (e) => {
-    e.preventDefault();
-    zone.classList.add('drag-over');
+  // The zone itself is just a click target — global page-wide DnD overlay
+  // (below) handles the actual file drops.
+}
+
+/**
+ * Page-wide drag overlay. Drop anywhere on the dashboard to send.
+ */
+function setupGlobalDragOverlay() {
+  const dashboard = document.getElementById('dashboard-view');
+  const zone = document.getElementById('drop-zone');
+  if (!dashboard || !zone) return;
+
+  let dragDepth = 0;
+  const setActive = (active) => {
+    dashboard.classList.toggle('page-drag-over', active);
+    zone.classList.toggle('drag-over', active);
+  };
+
+  window.addEventListener('dragenter', (e) => {
+    if (!dashboard.classList.contains('active')) return;
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    dragDepth++;
+    setActive(true);
   });
 
-  zone.addEventListener('dragover', (e) => {
+  window.addEventListener('dragover', (e) => {
+    if (!dashboard.classList.contains('active')) return;
     e.preventDefault();
-    zone.classList.add('drag-over');
   });
 
-  zone.addEventListener('dragleave', (e) => {
-    e.preventDefault();
-    // Only remove if we actually left the zone (not a child)
-    if (!zone.contains(e.relatedTarget)) {
-      zone.classList.remove('drag-over');
-    }
+  window.addEventListener('dragleave', () => {
+    if (!dashboard.classList.contains('active')) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) setActive(false);
   });
 
-  zone.addEventListener('drop', (e) => {
+  window.addEventListener('drop', (e) => {
+    if (!dashboard.classList.contains('active')) return;
     e.preventDefault();
-    zone.classList.remove('drag-over');
-    if (e.dataTransfer.files.length) {
+    dragDepth = 0;
+    setActive(false);
+    if (e.dataTransfer?.files?.length) {
       handleFiles(e.dataTransfer.files);
     }
   });
 }
 
-/**
- * Process a FileList from either the input or drag event.
- */
 function handleFiles(fileList) {
   if (!selectedUser) {
-    showNotification('Select a user first', 'error');
+    showNotification('Select a recipient first', 'error');
     return;
   }
-
   for (const file of fileList) {
     transferQueue.push({ file, targetUser: selectedUser });
   }
-
   startNextTransfer();
 }
 
 // ── Transfer Queue ─────────────────────────────
 
-/**
- * Kick off the next queued transfer if we're idle.
- */
 function startNextTransfer() {
   if (isSending || transferQueue.length === 0) return;
 
   const { file, targetUser } = transferQueue.shift();
-  pendingFile = file;
+  const correlation = nextCorrelation++;
+  pendingByCorrelation.set(correlation, file);
+  waitingInitiatedFor = correlation;
   isSending = true;
 
   socket.emit('transfer:request', {
@@ -159,25 +173,47 @@ function startNextTransfer() {
 function setupSocketListeners() {
   // Server assigned a transfer id for our request
   socket.on('transfer:initiated', ({ transferId }) => {
-    if (!pendingFile) return;
+    if (waitingInitiatedFor == null) return;
+    const file = pendingByCorrelation.get(waitingInitiatedFor);
+    pendingByCorrelation.delete(waitingInitiatedFor);
+    waitingInitiatedFor = null;
+    if (!file) return;
 
-    const file = pendingFile;
-    pendingFile = null;
-
-    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
-    outgoingTransfers.set(transferId, { file, totalChunks, sent: 0 });
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    outgoingTransfers.set(transferId, {
+      file,
+      totalChunks,
+      sentChunks: 0,
+      startedAt: 0, // set when first chunk is actually sent
+      lastTickAt: 0,
+      lastTickBytes: 0,
+    });
 
     createTransferElement(transferId, file.name, file.size, 'out', selectedUser);
-    updateTransferStatus(transferId, 'Waiting', 'waiting');
+    updateTransferStatus(transferId, 'Awaiting acceptance', 'waiting');
   });
 
-  // Recipient accepted — start sending chunks
+  socket.on('transfer:error', ({ message }) => {
+    showNotification(message || 'Transfer error', 'error');
+    // The error came back before we got transfer:initiated — clear our pending
+    if (waitingInitiatedFor != null) {
+      pendingByCorrelation.delete(waitingInitiatedFor);
+      waitingInitiatedFor = null;
+      isSending = false;
+      startNextTransfer();
+    }
+  });
+
   socket.on('transfer:accepted', ({ transferId }) => {
+    const tr = outgoingTransfers.get(transferId);
+    if (!tr) return;
+    tr.startedAt = Date.now();
+    tr.lastTickAt = tr.startedAt;
+    tr.lastTickBytes = 0;
     updateTransferStatus(transferId, 'Sending', 'sending');
     sendChunks(transferId);
   });
 
-  // Recipient rejected
   socket.on('transfer:rejected', ({ transferId }) => {
     showNotification('Transfer was declined', 'error');
     outgoingTransfers.delete(transferId);
@@ -186,24 +222,9 @@ function setupSocketListeners() {
     startNextTransfer();
   });
 
-  // Incoming transfer request (we are the receiver)
+  // Incoming request — we are the receiver
   socket.on('transfer:incoming', ({ transferId, from, fileName, fileSize, fileType }) => {
-    pendingIncomingTransferId = transferId;
-    pendingIncomingMeta = { from, fileName, fileSize, fileType };
-
-    // Populate the modal
-    const info = document.getElementById('transfer-modal-info');
-    const fname = document.getElementById('transfer-modal-filename');
-    const fsize = document.getElementById('transfer-modal-size');
-    if (info) info.textContent = `${from} wants to send you a file`;
-    if (fname) fname.textContent = fileName;
-    if (fsize) fsize.textContent = formatFileSize(fileSize);
-
-    // Show modal
-    document.getElementById('transfer-modal').classList.remove('hidden');
-
-    // Browser notification
-    showNotification(`📨 Incoming file from ${from}: ${fileName}`, 'info', 6000);
+    queueIncomingPrompt({ transferId, from, fileName, fileSize, fileType });
   });
 
   // Receive a chunk
@@ -214,61 +235,69 @@ function setupSocketListeners() {
     tr.chunks[chunkIndex] = chunk;
     tr.received++;
 
+    const now = Date.now();
+    const bytesReceived = sumChunkBytes(tr.chunks);
+    updateRateAndEta(transferId, tr, bytesReceived, now);
+
     const progress = Math.round((tr.received / totalChunks) * 100);
     updateTransferProgress(transferId, progress);
   });
 
-  // Outgoing progress (server relaying receiver's ack)
+  // Outgoing progress (server echoing receiver-side count)
   socket.on('transfer:progress', ({ transferId, progress }) => {
     updateTransferProgress(transferId, progress);
   });
 
-  // Transfer is complete
   socket.on('transfer:complete', ({ transferId }) => {
-    // Check if this is an incoming transfer we just finished receiving
     const incoming = incomingTransfers.get(transferId);
     if (incoming) {
       completeIncomingTransfer(transferId, incoming);
       return;
     }
-
-    // Otherwise it's our outgoing transfer confirmed done
     const outgoing = outgoingTransfers.get(transferId);
     if (outgoing) {
-      showNotification(`✓ Sent ${outgoing.file.name} successfully`, 'success');
+      showNotification(`Sent ${outgoing.file.name}`, 'success');
       updateTransferProgress(transferId, 100);
       updateTransferStatus(transferId, 'Complete', 'complete');
-      addActivityItem('📤', `Sent ${outgoing.file.name} (${formatFileSize(outgoing.file.size)})`, Date.now());
-
-      // Clean up after a short delay so user sees 100%
+      addActivityItem(
+        'sent',
+        `Sent ${outgoing.file.name}`,
+        formatFileSize(outgoing.file.size),
+        Date.now(),
+      );
       setTimeout(() => {
         outgoingTransfers.delete(transferId);
         removeTransferElement(transferId);
       }, 3000);
-
       isSending = false;
       startNextTransfer();
     }
   });
 
-  // Transfer cancelled
-  socket.on('transfer:cancelled', ({ transferId }) => {
-    showNotification('Transfer was cancelled', 'error');
-    outgoingTransfers.delete(transferId);
-    incomingTransfers.delete(transferId);
+  socket.on('transfer:cancelled', ({ transferId, reason }) => {
+    const wasOutgoing = outgoingTransfers.delete(transferId);
+    const wasIncoming = incomingTransfers.delete(transferId);
     removeTransferElement(transferId);
-    isSending = false;
-    startNextTransfer();
+
+    if (wasOutgoing || wasIncoming) {
+      const msg =
+        reason === 'idle_timeout'
+          ? 'Transfer cancelled (idle timeout)'
+          : reason === 'peer_disconnected'
+          ? 'Transfer cancelled (peer disconnected)'
+          : 'Transfer was cancelled';
+      showNotification(msg, 'error');
+    }
+
+    if (wasOutgoing) {
+      isSending = false;
+      startNextTransfer();
+    }
   });
 }
 
 // ── Sending Chunks ─────────────────────────────
 
-/**
- * Read the file in CHUNK_SIZE slices and emit each
- * as a binary event. A small delay every 10 chunks
- * prevents back-pressure from overwhelming the socket.
- */
 async function sendChunks(transferId) {
   const tr = outgoingTransfers.get(transferId);
   if (!tr) return;
@@ -276,6 +305,10 @@ async function sendChunks(transferId) {
   const { file, totalChunks } = tr;
 
   for (let i = 0; i < totalChunks; i++) {
+    if (!outgoingTransfers.has(transferId)) {
+      // Cancelled mid-stream
+      return;
+    }
     const start = i * CHUNK_SIZE;
     const slice = file.slice(start, start + CHUNK_SIZE);
     const buffer = await slice.arrayBuffer();
@@ -287,102 +320,171 @@ async function sendChunks(transferId) {
       chunk: buffer,
     });
 
-    tr.sent = i + 1;
-    const progress = Math.round((tr.sent / totalChunks) * 100);
+    tr.sentChunks = i + 1;
+    const bytesSent = Math.min(file.size, tr.sentChunks * CHUNK_SIZE);
+    updateRateAndEta(transferId, tr, bytesSent, Date.now());
+
+    const progress = Math.round((tr.sentChunks / totalChunks) * 100);
     updateTransferProgress(transferId, progress);
 
-    // Yield every 10 chunks to keep UI responsive
-    if (i % 10 === 9) {
-      await sleep(10);
-    }
+    if (i % 10 === 9) await sleep(10);
   }
 
-  socket.emit('transfer:complete', { transferId });
+  if (outgoingTransfers.has(transferId)) {
+    socket.emit('transfer:complete', { transferId });
+  }
+}
+
+// ── Speed / ETA tracking ───────────────────────
+
+/**
+ * Compute and render rolling rate + ETA for a transfer record.
+ */
+function updateRateAndEta(transferId, tr, bytesSoFar, now) {
+  if (!tr.lastTickAt) {
+    tr.lastTickAt = now;
+    tr.lastTickBytes = bytesSoFar;
+    return;
+  }
+  const dt = (now - tr.lastTickAt) / 1000;
+  if (dt < 0.5) return; // sample at most ~2 Hz to avoid jitter
+
+  const dBytes = bytesSoFar - tr.lastTickBytes;
+  const rate = dt > 0 ? dBytes / dt : 0;
+  tr.lastTickAt = now;
+  tr.lastTickBytes = bytesSoFar;
+
+  const fileSize = tr.fileSize ?? tr.file?.size ?? 0;
+  const remaining = Math.max(0, fileSize - bytesSoFar);
+  const eta = rate > 0 ? remaining / rate : Infinity;
+
+  const rateEl = document.getElementById(`rate-${transferId}`);
+  const etaEl = document.getElementById(`eta-${transferId}`);
+  if (rateEl) rateEl.textContent = formatRate(rate);
+  if (etaEl) etaEl.textContent = formatEta(eta);
+}
+
+function sumChunkBytes(chunks) {
+  let total = 0;
+  for (const c of chunks) {
+    if (!c) continue;
+    if (c.byteLength != null) total += c.byteLength;
+    else if (c.length != null) total += c.length;
+  }
+  return total;
 }
 
 // ── Completing an Incoming Transfer ────────────
 
-/**
- * Reassemble received chunks into a Blob, trigger
- * download, and optionally show a preview.
- */
 function completeIncomingTransfer(transferId, tr) {
   const blob = new Blob(tr.chunks, { type: tr.fileType || 'application/octet-stream' });
 
-  showNotification(`✓ Received ${tr.fileName}`, 'success');
+  showNotification(`Received ${tr.fileName}`, 'success');
   updateTransferProgress(transferId, 100);
   updateTransferStatus(transferId, 'Complete', 'complete');
-  addActivityItem('📥', `Received ${tr.fileName} (${formatFileSize(tr.fileSize)})`, Date.now());
+  addActivityItem(
+    'received',
+    `Received ${tr.fileName}`,
+    formatFileSize(tr.fileSize),
+    Date.now(),
+  );
 
-  // Auto-download
   triggerDownload(blob, tr.fileName);
 
-  // Show preview if we can
   if (isPreviewable(tr.fileType)) {
     showPreview(tr.fileName, blob, tr.fileType);
   }
 
-  // Clean up after a brief moment
   setTimeout(() => {
     incomingTransfers.delete(transferId);
     removeTransferElement(transferId);
   }, 3000);
 }
 
-// ── Modal Handlers ─────────────────────────────
+// ── Incoming Modal Queue ───────────────────────
+// Multiple files dropped in quick succession could fire several
+// transfer:incoming events. Queue them so each gets its own modal.
+
+const incomingQueue = [];
+let activeIncoming = null;
+
+function queueIncomingPrompt(meta) {
+  incomingQueue.push(meta);
+  showNotification(`Incoming file from ${meta.from}: ${meta.fileName}`, 'info', 6000, {
+    desktop: true,
+  });
+  if (!activeIncoming) showNextIncoming();
+}
+
+function showNextIncoming() {
+  const next = incomingQueue.shift();
+  if (!next) {
+    activeIncoming = null;
+    return;
+  }
+  activeIncoming = next;
+
+  const info = document.getElementById('transfer-modal-info');
+  const fname = document.getElementById('transfer-modal-filename');
+  const fsize = document.getElementById('transfer-modal-size');
+  if (info) info.textContent = `${next.from} would like to send you a file`;
+  if (fname) fname.textContent = next.fileName;
+  if (fsize) fsize.textContent = formatFileSize(next.fileSize);
+
+  document.getElementById('transfer-modal').classList.remove('hidden');
+}
+
+// ── Modal Buttons ──────────────────────────────
 
 function setupModalButtons() {
   const acceptBtn = document.getElementById('transfer-accept-btn');
   const rejectBtn = document.getElementById('transfer-reject-btn');
   const modal = document.getElementById('transfer-modal');
+  const overlay = document.getElementById('transfer-modal-overlay');
 
-  acceptBtn.addEventListener('click', () => {
-    if (!pendingIncomingTransferId || !pendingIncomingMeta) return;
+  const closeAndShowNext = () => {
+    activeIncoming = null;
+    modal.classList.add('hidden');
+    showNextIncoming();
+  };
 
-    const { from, fileName, fileSize, fileType } = pendingIncomingMeta;
-    const totalChunks = Math.ceil(fileSize / CHUNK_SIZE);
+  acceptBtn?.addEventListener('click', () => {
+    if (!activeIncoming) return;
+    const { transferId, from, fileName, fileSize, fileType } = activeIncoming;
+    const totalChunks = Math.max(1, Math.ceil(fileSize / CHUNK_SIZE));
 
-    incomingTransfers.set(pendingIncomingTransferId, {
+    incomingTransfers.set(transferId, {
       fileName,
       fileSize,
       fileType,
       chunks: new Array(totalChunks),
       totalChunks,
       received: 0,
+      startedAt: Date.now(),
+      lastTickAt: 0,
+      lastTickBytes: 0,
     });
 
-    createTransferElement(pendingIncomingTransferId, fileName, fileSize, 'in', from);
-    updateTransferStatus(pendingIncomingTransferId, 'Receiving', 'receiving');
+    createTransferElement(transferId, fileName, fileSize, 'in', from);
+    updateTransferStatus(transferId, 'Receiving', 'receiving');
+    socket.emit('transfer:accept', { transferId });
 
-    socket.emit('transfer:accept', { transferId: pendingIncomingTransferId });
-
-    pendingIncomingTransferId = null;
-    pendingIncomingMeta = null;
-    modal.classList.add('hidden');
+    closeAndShowNext();
   });
 
-  rejectBtn.addEventListener('click', () => {
-    if (pendingIncomingTransferId) {
-      socket.emit('transfer:reject', { transferId: pendingIncomingTransferId });
+  rejectBtn?.addEventListener('click', () => {
+    if (activeIncoming) {
+      socket.emit('transfer:reject', { transferId: activeIncoming.transferId });
     }
-    pendingIncomingTransferId = null;
-    pendingIncomingMeta = null;
-    modal.classList.add('hidden');
+    closeAndShowNext();
   });
 
-  // Close on overlay click
-  const overlay = document.getElementById('transfer-modal-overlay');
-  if (overlay) {
-    overlay.addEventListener('click', () => {
-      // Treat overlay click as reject
-      if (pendingIncomingTransferId) {
-        socket.emit('transfer:reject', { transferId: pendingIncomingTransferId });
-      }
-      pendingIncomingTransferId = null;
-      pendingIncomingMeta = null;
-      modal.classList.add('hidden');
-    });
-  }
+  overlay?.addEventListener('click', () => {
+    if (activeIncoming) {
+      socket.emit('transfer:reject', { transferId: activeIncoming.transferId });
+    }
+    closeAndShowNext();
+  });
 }
 
 // ── File Preview Modal ─────────────────────────
@@ -395,9 +497,8 @@ function setupPreviewModal() {
 
   const close = () => {
     modal.classList.add('hidden');
-    // Revoke object URLs to free memory
     const body = document.getElementById('preview-body');
-    body.querySelectorAll('img, video, audio, iframe').forEach(el => {
+    body.querySelectorAll('img, video, audio, iframe').forEach((el) => {
       if (el.src && el.src.startsWith('blob:')) URL.revokeObjectURL(el.src);
     });
     body.innerHTML = '';
@@ -405,19 +506,14 @@ function setupPreviewModal() {
     previewFileName = null;
   };
 
-  closeBtn.addEventListener('click', close);
-  overlay.addEventListener('click', close);
+  closeBtn?.addEventListener('click', close);
+  overlay?.addEventListener('click', close);
 
-  downloadBtn.addEventListener('click', () => {
-    if (previewBlob && previewFileName) {
-      triggerDownload(previewBlob, previewFileName);
-    }
+  downloadBtn?.addEventListener('click', () => {
+    if (previewBlob && previewFileName) triggerDownload(previewBlob, previewFileName);
   });
 }
 
-/**
- * Determine if a MIME type can be previewed in-browser.
- */
 function isPreviewable(fileType) {
   if (!fileType) return false;
   return (
@@ -430,9 +526,6 @@ function isPreviewable(fileType) {
   );
 }
 
-/**
- * Show the preview modal with appropriate content.
- */
 function showPreview(fileName, blob, fileType) {
   const modal = document.getElementById('preview-modal');
   const title = document.getElementById('preview-title');
@@ -454,7 +547,6 @@ function showPreview(fileName, blob, fileType) {
     const video = document.createElement('video');
     video.src = url;
     video.controls = true;
-    video.autoplay = false;
     body.appendChild(video);
   } else if (fileType.startsWith('audio/')) {
     const audio = document.createElement('audio');
@@ -466,7 +558,6 @@ function showPreview(fileName, blob, fileType) {
     iframe.src = url;
     body.appendChild(iframe);
   } else if (fileType.startsWith('text/') || fileType === 'application/json') {
-    // Read as text
     const reader = new FileReader();
     reader.onload = () => {
       const pre = document.createElement('pre');
@@ -475,12 +566,11 @@ function showPreview(fileName, blob, fileType) {
     };
     reader.readAsText(blob);
   } else {
-    // Generic file icon
     body.innerHTML = `
       <div class="preview-file-icon">
-        <span class="icon">📄</span>
+        <span class="icon">FILE</span>
         <p>${escapeHtml(fileName)}</p>
-        <p style="color: var(--text-tertiary)">${formatFileSize(blob.size)}</p>
+        <p class="muted">${formatFileSize(blob.size)}</p>
       </div>
     `;
   }
@@ -491,8 +581,7 @@ function showPreview(fileName, blob, fileType) {
 // ── Transfer UI Elements ───────────────────────
 
 /**
- * Build and insert a transfer progress card into #transfers-list.
- *
+ * Build a transfer card.
  * @param {string} transferId
  * @param {string} fileName
  * @param {number} fileSize
@@ -501,46 +590,67 @@ function showPreview(fileName, blob, fileType) {
  */
 function createTransferElement(transferId, fileName, fileSize, direction, peerUser) {
   const list = document.getElementById('transfers-list');
-
-  // Remove empty state
   const empty = document.getElementById('transfers-empty');
   if (empty) empty.remove();
 
-  const icon = getFileIcon(fileName);
-  const dirLabel = direction === 'out'
-    ? `↑ Sending to ${escapeHtml(peerUser)}`
-    : `↓ Receiving from ${escapeHtml(peerUser)}`;
+  const dirLabel =
+    direction === 'out'
+      ? `Sending to ${escapeHtml(peerUser)}`
+      : `Receiving from ${escapeHtml(peerUser)}`;
+  const dirGlyph = direction === 'out' ? '↑' : '↓';
 
   const el = document.createElement('div');
-  el.className = 'transfer-item';
+  el.className = `transfer-item transfer-${direction}`;
   el.id = `transfer-${transferId}`;
   el.innerHTML = `
     <div class="transfer-header">
       <div class="transfer-file-info">
-        <span class="transfer-file-icon">${icon}</span>
-        <span class="transfer-file-name">${escapeHtml(fileName)}</span>
+        <span class="transfer-file-glyph" aria-hidden="true">${dirGlyph}</span>
+        <span class="transfer-file-name"></span>
       </div>
-      <span class="transfer-file-size">${formatFileSize(fileSize)}</span>
+      <div class="transfer-meta-right">
+        <span class="transfer-file-size"></span>
+        <button class="transfer-cancel-btn" type="button" title="Cancel transfer" aria-label="Cancel transfer">×</button>
+      </div>
     </div>
     <div class="transfer-progress">
       <div class="transfer-progress-bar" id="progress-bar-${transferId}" style="width: 0%"></div>
     </div>
     <div class="transfer-footer">
       <div class="transfer-meta">
-        <span class="transfer-direction">${dirLabel}</span>
+        <span class="transfer-direction"></span>
         <span class="transfer-status waiting" id="status-${transferId}">Waiting</span>
       </div>
-      <span class="transfer-percentage" id="percent-${transferId}">0%</span>
+      <div class="transfer-stats">
+        <span class="transfer-rate" id="rate-${transferId}">—</span>
+        <span class="transfer-eta" id="eta-${transferId}">—</span>
+        <span class="transfer-percentage" id="percent-${transferId}">0%</span>
+      </div>
     </div>
   `;
+
+  // Safe text insertion
+  el.querySelector('.transfer-file-name').textContent = fileName;
+  el.querySelector('.transfer-file-size').textContent = formatFileSize(fileSize);
+  el.querySelector('.transfer-direction').textContent = dirLabel;
+
+  // Cancel button — only meaningful for in-progress transfers
+  el.querySelector('.transfer-cancel-btn').addEventListener('click', () => {
+    if (confirm('Cancel this transfer?')) {
+      socket.emit('transfer:cancel', { transferId });
+    }
+  });
 
   list.prepend(el);
 }
 
-/**
- * Update progress bar and percentage text.
- */
 function updateTransferProgress(transferId, progress) {
+  // Throttle DOM writes
+  const last = lastUiUpdateAt.get(transferId) || 0;
+  const now = performance.now();
+  if (progress < 100 && now - last < PROGRESS_UI_THROTTLE_MS) return;
+  lastUiUpdateAt.set(transferId, now);
+
   const bar = document.getElementById(`progress-bar-${transferId}`);
   const pct = document.getElementById(`percent-${transferId}`);
   if (bar) {
@@ -550,9 +660,6 @@ function updateTransferProgress(transferId, progress) {
   if (pct) pct.textContent = `${progress}%`;
 }
 
-/**
- * Update the status badge text and colour class.
- */
 function updateTransferStatus(transferId, text, className) {
   const el = document.getElementById(`status-${transferId}`);
   if (!el) return;
@@ -560,49 +667,24 @@ function updateTransferStatus(transferId, text, className) {
   el.className = `transfer-status ${className}`;
 }
 
-/**
- * Remove a transfer card from the DOM.
- */
 function removeTransferElement(transferId) {
+  lastUiUpdateAt.delete(transferId);
   const el = document.getElementById(`transfer-${transferId}`);
-  if (el) {
-    el.style.opacity = '0';
-    el.style.transform = 'translateX(-20px)';
-    setTimeout(() => {
-      el.remove();
-      // Re-add empty state if list is now empty
-      const list = document.getElementById('transfers-list');
-      if (list && list.children.length === 0) {
-        list.innerHTML = '<div class="empty-state" id="transfers-empty"><span>No active transfers</span></div>';
-      }
-    }, 300);
-  }
+  if (!el) return;
+  el.style.opacity = '0';
+  el.style.transform = 'translateX(-20px)';
+  setTimeout(() => {
+    el.remove();
+    const list = document.getElementById('transfers-list');
+    if (list && list.children.length === 0) {
+      list.innerHTML =
+        '<div class="empty-state" id="transfers-empty"><span>No active transfers</span></div>';
+    }
+  }, 300);
 }
 
 // ── Helpers ────────────────────────────────────
 
-/**
- * Pick an emoji icon based on file extension.
- */
-function getFileIcon(fileName) {
-  const ext = (fileName.split('.').pop() || '').toLowerCase();
-  const map = {
-    jpg: '🖼️', jpeg: '🖼️', png: '🖼️', gif: '🖼️', webp: '🖼️', svg: '🖼️', bmp: '🖼️',
-    mp4: '🎬', mov: '🎬', avi: '🎬', mkv: '🎬', webm: '🎬',
-    mp3: '🎵', wav: '🎵', flac: '🎵', ogg: '🎵', aac: '🎵',
-    pdf: '📕', doc: '📄', docx: '📄', txt: '📝', md: '📝',
-    xls: '📊', xlsx: '📊', csv: '📊',
-    ppt: '📐', pptx: '📐',
-    zip: '📦', rar: '📦', '7z': '📦', tar: '📦', gz: '📦',
-    js: '💻', ts: '💻', py: '💻', html: '💻', css: '💻', json: '💻',
-    exe: '⚙️', dmg: '⚙️', msi: '⚙️',
-  };
-  return map[ext] || '📄';
-}
-
-/**
- * Programmatically trigger a file download.
- */
 function triggerDownload(blob, fileName) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -611,14 +693,11 @@ function triggerDownload(blob, fileName) {
   document.body.appendChild(a);
   a.click();
   setTimeout(() => {
-    document.body.removeChild(a);
+    a.remove();
     URL.revokeObjectURL(url);
   }, 100);
 }
 
-/**
- * Promise-based sleep helper.
- */
 function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
